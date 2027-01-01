@@ -11,7 +11,7 @@ from dotenv import dotenv_values, load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.getenv("DATA_DIR", "").strip() or (BASE_DIR / "data"))
 PROJECTS_DIR = DATA_DIR / "projects"
 UPLOADS_DIR = DATA_DIR / "uploads"
 CACHE_DIR = DATA_DIR / "cache"
@@ -88,7 +88,11 @@ def update_env_values(updates: dict[str, str]) -> None:
             new_lines.append(f"{k}={v}")
             os.environ[k] = v
 
-    ENV_PATH.write_text("\n".join(new_lines).strip() + "\n", encoding="utf-8")
+    try:
+        ENV_PATH.write_text("\n".join(new_lines).strip() + "\n", encoding="utf-8")
+    except OSError:
+        # Container / serverless runtime may have read-only app dir; os.environ is updated in-memory
+        pass
 
 
 def _search_winget_binary(name: str) -> str | None:
