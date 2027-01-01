@@ -539,5 +539,8 @@ if FRONTEND_DIST.exists():
             return FileResponse(str(candidate))
         index = FRONTEND_DIST / "index.html"
         if index.exists():
-            return FileResponse(str(index))
+            return FileResponse(
+                str(index),
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
         return JSONResponse(status_code=404, content={"detail": "Frontend build not found."})
