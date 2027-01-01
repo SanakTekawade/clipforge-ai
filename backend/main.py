@@ -1,0 +1,543 @@
+from __future__ import annotations
+
+import io
+import json
+import logging
+import re
+import shutil
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import database as db
+from .config import (
+    FRONTEND_DIST,
+    PROJECTS_DIR,
+    RECOMMENDED_MODELS,
+    detect_hardware,
+    get_gemini_api_key,
+    get_gemini_model,
+    get_masked_key,
+    update_env_values,
+)
+from .gemini_service import verify_api_key_and_model
+from .pipeline import (
+    cancel_project,
+    generate_clips_from_moments,
+    rerender_single_clip,
+    start_project_job,
+)
+from .video_processor import (
+    fetch_youtube_metadata,
+    is_valid_youtube_url,
+    sha256_file,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logger = logging.getLogger("clipforge")
+
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wmv", ".flv"}
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+
+app = FastAPI(title="ClipForge AI API", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    db.init_db()
+    hw = detect_hardware()
+    logger.info(
+        "ClipForge AI started | Python %s | FFmpeg=%s | NVENC=%s | Whisper=%s (%s) | libass=%s",
+        hw["python_version"],
+        hw["ffmpeg_available"],
+        hw["nvenc_available"],
+        hw["whisper_available"],
+        hw["whisper_device"],
+        hw["libass_available"],
+    )
+
+
+def _safe_path(base: Path, *parts: str) -> Path:
+    for p in parts:
+        if not p or ".." in p or "/" in p or "\\" in p or not SAFE_FILENAME_RE.match(p):
+            raise HTTPException(status_code=400, detail="Invalid file path")
+    target = (base.joinpath(*parts)).resolve()
+    if not str(target).startswith(str(base.resolve())):
+        raise HTTPException(status_code=403, detail="Access denied")
+    return target
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    hw = detect_hardware()
+    api_key = get_gemini_api_key()
+    return {
+        "status": "ok",
+        "gemini": {
+            "configured": bool(api_key),
+            "key_preview": get_masked_key(api_key),
+            "model": get_gemini_model(),
+            "recommended_models": RECOMMENDED_MODELS,
+        },
+        "hardware": hw,
+    }
+
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    api_key = get_gemini_api_key()
+    return {
+        "gemini_configured": bool(api_key),
+        "gemini_key_preview": get_masked_key(api_key),
+        "gemini_model": get_gemini_model(),
+        "recommended_models": RECOMMENDED_MODELS,
+        "preferences": db.get_app_settings(),
+        "hardware": detect_hardware(),
+    }
+
+
+@app.put("/api/settings")
+async def update_settings(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    env_updates: dict[str, str] = {}
+    if "gemini_api_key" in body and isinstance(body["gemini_api_key"], str):
+        val = body["gemini_api_key"].strip()
+        if val and not val.startswith("AIza..."):
+            env_updates["GEMINI_API_KEY"] = val
+        elif val == "":
+            env_updates["GEMINI_API_KEY"] = ""
+    if "gemini_model" in body and isinstance(body["gemini_model"], str):
+        val = body["gemini_model"].strip()
+        if val:
+            env_updates["GEMINI_MODEL"] = val
+    if env_updates:
+        update_env_values(env_updates)
+
+    if isinstance(body.get("preferences"), dict):
+        db.save_app_settings(body["preferences"])
+
+    return get_settings()
+
+
+@app.post("/api/settings/verify-gemini")
+async def verify_gemini(request: Request) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    api_key = body.get("gemini_api_key")
+    model = body.get("gemini_model")
+    if isinstance(api_key, str) and api_key.strip().startswith("AIza..."):
+        api_key = None
+    return verify_api_key_and_model(api_key=api_key, model_name=model)
+
+
+@app.post("/api/validate-url")
+async def validate_url(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    url = str(body.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Please enter a YouTube video URL.")
+    if not is_valid_youtube_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid YouTube URL. Supported: youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/...",
+        )
+    try:
+        meta = fetch_youtube_metadata(url)
+        return meta
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/projects")
+async def create_project(
+    url: str = Form(default=""),
+    file: UploadFile | None = File(default=None),
+    title: str = Form(default=""),
+    max_clips: int = Form(default=10),
+    min_duration: int = Form(default=30),
+    max_duration: int = Form(default=60),
+    aspect_ratio: str = Form(default="9:16"),
+    layout: str = Form(default="smart_crop"),
+    quality: str = Form(default="1080p"),
+    focus_prompt: str = Form(default=""),
+    enable_subtitles: str = Form(default="true"),
+    silence_removal: str = Form(default="false"),
+    whisper_model: str = Form(default="base"),
+    analysis_mode: str = Form(default="fast"),
+    subtitle_style: str = Form(default="{}"),
+    gaming_mode: str = Form(default="false"),
+    gaming_settings: str = Form(default="{}"),
+) -> dict[str, Any]:
+    clean_url = (url or "").strip()
+    has_file = file is not None and bool(file.filename)
+
+    if not has_file and not clean_url:
+        raise HTTPException(status_code=400, detail="Paste a YouTube link or upload a video file.")
+    if not has_file and not is_valid_youtube_url(clean_url):
+        raise HTTPException(status_code=400, detail="Please provide a valid YouTube video URL.")
+    if not get_gemini_api_key():
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY is not configured. Open Settings to add your Gemini API key first.",
+        )
+
+    project_id = f"proj_{uuid.uuid4().hex[:10]}"
+    proj_dir = PROJECTS_DIR / project_id
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    source_path_str = ""
+    source_type = "youtube"
+    source_hash = ""
+    proj_title = title.strip() or "YouTube Video"
+
+    if has_file and file is not None:
+        source_type = "upload"
+        clean_url = ""
+        ext = Path(file.filename or "video.mp4").suffix.lower()
+        if ext not in ALLOWED_VIDEO_EXTS:
+            shutil.rmtree(proj_dir, ignore_errors=True)
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported video format '{ext}'. Supported: {', '.join(sorted(ALLOWED_VIDEO_EXTS))}",
+            )
+        dest = proj_dir / f"source{ext}"
+        try:
+            with dest.open("wb") as out:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+        except Exception as exc:
+            shutil.rmtree(proj_dir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail=f"Failed to save uploaded video: {exc}")
+        source_path_str = str(dest)
+        source_hash = sha256_file(dest)
+        proj_title = title.strip() or Path(file.filename or "Uploaded Video").stem
+
+    try:
+        sub_style_parsed = json.loads(subtitle_style) if subtitle_style else {}
+    except Exception:
+        sub_style_parsed = {}
+    try:
+        gaming_settings_parsed = json.loads(gaming_settings) if gaming_settings else {}
+    except Exception:
+        gaming_settings_parsed = {}
+
+    min_d = max(5, min(300, int(min_duration)))
+    max_d = max(min_d + 5, min(600, int(max_duration)))
+    ar = aspect_ratio if aspect_ratio in ("9:16", "16:9", "1:1", "original") else "9:16"
+    ly = layout if layout in ("smart_crop", "crop", "blur", "original") else "smart_crop"
+    ql = quality.lower() if quality.lower() in ("720p", "1080p", "4k") else "1080p"
+
+    settings = {
+        "max_clips": max(1, min(30, int(max_clips))),
+        "min_duration": min_d,
+        "max_duration": max_d,
+        "aspect_ratio": ar,
+        "layout": ly,
+        "quality": ql,
+        "focus_prompt": focus_prompt.strip(),
+        "enable_subtitles": enable_subtitles.lower() in ("true", "1", "yes", "on"),
+        "silence_removal": silence_removal.lower() in ("true", "1", "yes", "on"),
+        "whisper_model": whisper_model if whisper_model in ("tiny", "base", "small", "medium") else "base",
+        "analysis_mode": analysis_mode if analysis_mode in ("fast", "visual") else "fast",
+        "gaming_mode": gaming_mode.lower() in ("true", "1", "yes", "on"),
+        "gaming_settings": gaming_settings_parsed,
+        "model": get_gemini_model(),
+        "subtitle_style": sub_style_parsed,
+    }
+
+    project = db.create_project(
+        project_id=project_id,
+        title=proj_title,
+        source_type=source_type,
+        source_url=clean_url,
+        source_hash=source_hash,
+        source_path=source_path_str,
+        settings=settings,
+    )
+    start_project_job(project_id)
+    return project
+
+
+@app.get("/api/projects")
+def get_projects() -> list[dict[str, Any]]:
+    return db.list_projects()
+
+
+@app.get("/api/projects/{project_id}")
+def get_project_detail(project_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    proj = db.get_project(project_id, include_transcript=False, include_candidates=True)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    proj["clips"] = db.list_clips(project_id=project_id, sort_by="score_desc")
+    return proj
+
+
+@app.post("/api/projects/{project_id}/generate-moments")
+async def generate_moments_endpoint(project_id: str, request: Request) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    body = await request.json()
+    moments = body.get("moments") or []
+    if not isinstance(moments, list) or not moments:
+        raise HTTPException(status_code=400, detail="Select at least one timeline moment.")
+    try:
+        clips = generate_clips_from_moments(project_id, moments)
+        return {"created": len(clips), "clips": clips}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        logger.exception("Batch moment generation failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"Failed to generate selected moments: {exc}")
+
+
+@app.delete("/api/projects/{project_id}")
+def remove_project(project_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    cancel_project(project_id)
+    ok = db.delete_project(project_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Project not found")
+    proj_dir = PROJECTS_DIR / project_id
+    if proj_dir.exists():
+        shutil.rmtree(proj_dir, ignore_errors=True)
+    return {"deleted": True, "id": project_id}
+
+
+@app.post("/api/projects/{project_id}/cancel")
+def cancel_project_endpoint(project_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    ok = cancel_project(project_id)
+    return {"cancelled": ok, "id": project_id}
+
+
+@app.post("/api/projects/{project_id}/retry")
+def retry_project_endpoint(project_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    proj = db.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if proj["status"] in ("queued", "processing"):
+        raise HTTPException(status_code=409, detail="Project is already processing.")
+    db.update_project(
+        project_id,
+        status="queued",
+        stage="validating",
+        progress=0,
+        stage_detail="Retrying...",
+        error="",
+        error_code="",
+    )
+    start_project_job(project_id)
+    return db.get_project(project_id)  # type: ignore[return-value]
+
+
+@app.get("/api/projects/{project_id}/download-all")
+def download_all_clips_zip(project_id: str):
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    proj = db.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    clips = db.list_clips(project_id=project_id, sort_by="score_desc")
+    existing = [c for c in clips if c.get("file_path") and Path(c["file_path"]).exists()]
+    if not existing:
+        raise HTTPException(status_code=404, detail="No rendered clips available to download.")
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        metadata_lines = [f"ClipForge AI Export — {proj['title']}", f"Source: {proj.get('source_url') or 'Uploaded file'}", ""]
+        for c in existing:
+            src = Path(c["file_path"])
+            safe_title = re.sub(r"[^A-Za-z0-9_-]+", "_", c["title"]).strip("_")[:48] or c["id"]
+            arc_name = f"{c['clip_index']:02d}_score{c['score']}_{safe_title}.mp4"
+            zf.write(src, arcname=arc_name)
+            metadata_lines.extend(
+                [
+                    f"--- {arc_name} ---",
+                    f"Title: {c['title']}",
+                    f"Viral Score: {c['score']}/100",
+                    f"Timestamps: {c['orig_start']:.1f}s - {c['orig_end']:.1f}s",
+                    f"Hook: {c['hook']}",
+                    f"Reason: {c['reason']}",
+                    f"YouTube Title: {c['youtube_title']}",
+                    f"Instagram Caption: {c['instagram_caption']}",
+                    f"Facebook Caption: {c['facebook_caption']}",
+                    f"Hashtags: {' '.join(c.get('hashtags') or [])}",
+                    "",
+                ]
+            )
+        zf.writestr("captions_and_metadata.txt", "\n".join(metadata_lines))
+
+    zip_buf.seek(0)
+    safe_proj = re.sub(r"[^A-Za-z0-9_-]+", "_", proj["title"]).strip("_")[:40] or project_id
+    return StreamingResponse(
+        zip_buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="ClipForge_{safe_proj}.zip"'},
+    )
+
+
+@app.get("/api/clips")
+def get_clips(
+    project_id: str | None = Query(default=None),
+    search: str = Query(default=""),
+    min_score: int = Query(default=0, ge=0, le=100),
+    sort_by: str = Query(default="score_desc"),
+) -> list[dict[str, Any]]:
+    return db.list_clips(project_id=project_id, search=search, min_score=min_score, sort_by=sort_by)
+
+
+@app.get("/api/clips/{clip_id}")
+def get_clip_detail(clip_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip ID")
+    clip = db.get_clip(clip_id, include_words=True)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    proj = db.get_project(clip["project_id"])
+    clip["project_title"] = proj["title"] if proj else ""
+    clip["project_duration"] = proj["duration"] if proj else 0
+    return clip
+
+
+@app.patch("/api/clips/{clip_id}")
+async def patch_clip(clip_id: str, request: Request) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip ID")
+    body = await request.json()
+    allowed = {
+        "title",
+        "hook",
+        "description",
+        "reason",
+        "hashtags",
+        "youtube_title",
+        "instagram_caption",
+        "facebook_caption",
+        "caption",
+        "trim_start",
+        "trim_end",
+        "aspect_ratio",
+        "layout",
+        "quality",
+        "crop_x",
+        "crop_y",
+        "crop_zoom",
+        "silence_removed",
+        "subtitle_style",
+    }
+    updates = {k: v for k, v in body.items() if k in allowed}
+    updated = db.update_clip(clip_id, **updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    return updated
+
+
+@app.post("/api/clips/{clip_id}/render")
+async def render_clip_endpoint(clip_id: str, request: Request) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip ID")
+    edits: dict[str, Any] = {}
+    try:
+        edits = await request.json()
+    except Exception:
+        pass
+    try:
+        updated = rerender_single_clip(clip_id, edits)
+        return updated
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        logger.exception("Re-render failed for %s: %s", clip_id, exc)
+        raise HTTPException(status_code=500, detail=f"Re-render failed: {exc}")
+
+
+@app.delete("/api/clips/{clip_id}")
+def remove_clip(clip_id: str) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip ID")
+    clip = db.delete_clip(clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    for key in ("file_path", "thumbnail_path"):
+        p_str = clip.get(key)
+        if p_str:
+            p = Path(p_str)
+            p.unlink(missing_ok=True)
+            p.with_suffix(".ass").unlink(missing_ok=True)
+    return {"deleted": True, "id": clip_id}
+
+
+@app.get("/api/media/projects/{project_id}/{filename}")
+def serve_project_media(project_id: str, filename: str):
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    path = _safe_path(PROJECTS_DIR, project_id, filename)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(path))
+
+
+@app.get("/api/media/clips/{project_id}/{filename}")
+def serve_clip_media(project_id: str, filename: str, download: int = Query(default=0)):
+    if not SAFE_ID_RE.match(project_id):
+        raise HTTPException(status_code=400, detail="Invalid project ID")
+    path = _safe_path(PROJECTS_DIR, project_id, "clips", filename)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Clip file not found")
+    headers = {}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    else:
+        headers["Cache-Control"] = "no-store"
+    return FileResponse(str(path), headers=headers)
+
+
+# Serve built React SPA when present
+if FRONTEND_DIST.exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "Not found"})
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
+            return FileResponse(str(candidate))
+        index = FRONTEND_DIST / "index.html"
+        if index.exists():
+            return FileResponse(str(index))
+        return JSONResponse(status_code=404, content={"detail": "Frontend build not found."})
