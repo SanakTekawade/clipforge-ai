@@ -53,6 +53,12 @@ def classify_ytdlp_error(exc: Exception) -> tuple[str, str]:
     if any(k in low for k in ("private video", "this video is unavailable", "removed", "deleted")):
         return ("video_unavailable", "This YouTube video is private, deleted, or unavailable.")
     if any(k in low for k in ("sign in to confirm", "age-restricted", "cookies", "login required", "bot")):
+        is_cloud = bool(str(Path("/tmp/clipforge_data")) == str(Path(__file__).resolve().parent.parent / "data") or __import__("os").getenv("VERCEL") or __import__("os").getenv("DATA_DIR", "").startswith("/tmp"))
+        if is_cloud:
+            return (
+                "cloud_youtube_blocked",
+                "YouTube blocked direct streaming from this cloud server's IP. To clip YouTube URLs directly with zero issues, run ClipForge AI locally (double-click start.bat on your PC), or upload the video file directly.",
+            )
         return (
             "auth_required",
             "YouTube requires authentication or age verification for this video. Try uploading the video file directly instead.",
@@ -66,6 +72,29 @@ def classify_ytdlp_error(exc: Exception) -> tuple[str, str]:
     if any(k in low for k in ("429", "too many requests", "rate")):
         return ("rate_limited", "YouTube rate-limited the download request. Wait a bit or upload the file directly.")
     return ("download_failed", f"Video download failed: {msg[:280]}")
+
+
+def _fetch_youtube_oembed(url: str, vid: str) -> dict[str, Any] | None:
+    """Use YouTube's official public oEmbed API for title/channel/thumbnail preview."""
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return {
+            "valid": True,
+            "video_id": vid,
+            "title": data.get("title") or f"YouTube Video ({vid})",
+            "duration": 0.0,
+            "uploader": data.get("author_name") or "",
+            "thumbnail": data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            "max_height": 1080,
+            "supports_4k": False,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "note": "Preview loaded via YouTube oEmbed (full metadata & direct cloud downloads may be restricted on datacenter IPs).",
+        }
+    except Exception:
+        return None
 
 
 def fetch_youtube_metadata(url: str) -> dict[str, Any]:
@@ -106,6 +135,9 @@ def fetch_youtube_metadata(url: str) -> dict[str, Any]:
                 "url": f"https://www.youtube.com/watch?v={vid}",
             }
     except Exception as exc:
+        oembed = _fetch_youtube_oembed(url, vid)
+        if oembed:
+            return oembed
         code, msg = classify_ytdlp_error(exc)
         raise RuntimeError(f"{code}: {msg}") from exc
 
