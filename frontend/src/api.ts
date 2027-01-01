@@ -64,12 +64,32 @@ export const api = {
   },
 
   async createProject(formData: FormData): Promise<Project> {
-    return handleJson<Project>(
-      await fetch('/api/projects', {
-        method: 'POST',
-        body: formData,
-      }),
-    )
+    const file = formData.get('file')
+    const isVercelHost =
+      typeof window !== 'undefined' && window.location.hostname.endsWith('.vercel.app')
+    if (isVercelHost && file instanceof File && file.size > 4.2 * 1024 * 1024) {
+      const mb = (file.size / (1024 * 1024)).toFixed(1)
+      throw new Error(
+        `This video is ${mb} MB, which exceeds Vercel's 4.5 MB serverless upload limit. Run ClipForge AI locally (double-click start.bat → http://127.0.0.1:8000) for unlimited video uploads and full YouTube URL support.`,
+      )
+    }
+    try {
+      return await handleJson<Project>(
+        await fetch('/api/projects', {
+          method: 'POST',
+          body: formData,
+        }),
+      )
+    } catch (err) {
+      if (err instanceof TypeError && err.message.toLowerCase().includes('fetch')) {
+        throw new Error(
+          isVercelHost
+            ? 'Upload blocked by Vercel serverless limits (max 4.5 MB file size / timeout). Use your local ClipForge AI app (start.bat → http://127.0.0.1:8000) for full video uploads and YouTube links.'
+            : 'Could not reach the local backend server. Make sure start.bat is running on http://127.0.0.1:8000.',
+        )
+      }
+      throw err
+    }
   },
 
   async listProjects(): Promise<Project[]> {
