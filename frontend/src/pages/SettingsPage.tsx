@@ -22,6 +22,8 @@ import type {
   VerifyGeminiResult,
   VideoQuality,
   YouTubeAuthStatus,
+  GeminiQuotaSnapshot,
+  YouTubeUploadRecord,
 } from '../types'
 
 interface SettingsPageProps {
@@ -47,6 +49,23 @@ export function SettingsPage({ settings, onSettingsUpdated }: SettingsPageProps)
   const [ytBusy, setYtBusy] = useState(false)
   const [ytMsg, setYtMsg] = useState('')
   const [ytErr, setYtErr] = useState('')
+  const [quota, setQuota] = useState<GeminiQuotaSnapshot | null>(null)
+  const [uploads, setUploads] = useState<YouTubeUploadRecord[]>([])
+
+  const loadQuotaAndUploads = () => {
+    api.getGeminiQuota().then(setQuota).catch(() => {})
+    api.listYouTubeUploads(20).then(setUploads).catch(() => {})
+  }
+
+  const handleResumeQuota = async () => {
+    try {
+      const r = await api.resumeGeminiQuota()
+      setQuota(r.quota)
+      setSavedMsg(`Resumed ${r.resumed_projects.length} paused job(s).`)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to resume')
+    }
+  }
 
   const loadYtStatus = () => {
     api
@@ -57,6 +76,7 @@ export function SettingsPage({ settings, onSettingsUpdated }: SettingsPageProps)
 
   useEffect(() => {
     loadYtStatus()
+    loadQuotaAndUploads()
     const onMsg = (e: MessageEvent) => {
       if (e.data && e.data.type === 'youtube_connected') {
         loadYtStatus()
@@ -357,6 +377,24 @@ export function SettingsPage({ settings, onSettingsUpdated }: SettingsPageProps)
               </label>
 
               <label className="block space-y-1">
+                <span className="text-xs text-zinc-400">Render Speed Preset</span>
+                <select
+                  value={prefs.render_preset || 'balanced'}
+                  onChange={(e) =>
+                    setPrefs({
+                      ...prefs,
+                      render_preset: e.target.value as 'fast' | 'balanced' | 'quality',
+                    })
+                  }
+                  className="w-full rounded-xl bg-[#07090F] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                >
+                  <option value="fast">Fast (Quickest render)</option>
+                  <option value="balanced">Balanced (Recommended)</option>
+                  <option value="quality">Quality (Best sharpness)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1">
                 <span className="text-xs text-zinc-400">Whisper Model</span>
                 <select
                   value={prefs.whisper_model}
@@ -573,7 +611,89 @@ export function SettingsPage({ settings, onSettingsUpdated }: SettingsPageProps)
             {ytErr}
           </div>
         )}
+
+        {uploads.length > 0 && (
+          <div className="pt-3 border-t border-white/[0.06] space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold text-zinc-300">Recent YouTube Upload History</h3>
+              <button type="button" onClick={loadQuotaAndUploads} className="text-[11px] text-purple-300 hover:text-purple-200">
+                Refresh
+              </button>
+            </div>
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+              {uploads.map((u) => (
+                <div key={u.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#07090F] border border-white/[0.06] text-xs">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-zinc-100 font-semibold truncate">{u.title}</div>
+                    <div className="text-[10px] text-zinc-500">
+                      {u.privacy_status.toUpperCase()}
+                      {u.publish_at ? ` · Scheduled: ${new Date(u.publish_at).toLocaleString()}` : ''}
+                      {u.error ? ` · ${u.error}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                      u.status === 'completed'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : u.status === 'failed'
+                        ? 'bg-rose-500/15 text-rose-300'
+                        : 'bg-purple-500/20 text-purple-200'
+                    }`}>
+                      {u.status === 'uploading' ? `${Math.round(u.progress)}%` : u.status}
+                    </span>
+                    {u.url && (
+                      <a href={u.url} target="_blank" rel="noreferrer" className="text-[11px] text-purple-300 hover:underline">
+                        Open ↗
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
+
+      {/* Gemini API Quota & Queue Status */}
+      {quota && (
+        <section className="rounded-2xl bg-[#0F121D] border border-white/[0.07] p-6 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-bold text-white text-base">Gemini API Quota &amp; Queue ({quota.date_key})</h2>
+            {quota.is_paused ? (
+              <button
+                type="button"
+                onClick={handleResumeQuota}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-bold text-amber-200"
+              >
+                Resume Paused Jobs Now
+              </button>
+            ) : (
+              <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                Queue Healthy
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+            {[
+              { label: 'API Requests', val: quota.requests },
+              { label: 'Cache Hits Saved', val: quota.cache_hits },
+              { label: '429 Rate Limits', val: quota.errors_429 },
+              { label: '503 Retries', val: quota.errors_503 },
+              { label: 'Active / Waiting', val: `${quota.active_calls} / ${quota.waiting_calls}` },
+            ].map(({ label, val }) => (
+              <div key={label} className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.05]">
+                <div className="text-[11px] text-zinc-400">{label}</div>
+                <div className="text-lg font-extrabold text-white mt-0.5 tabular-nums">{val}</div>
+              </div>
+            ))}
+          </div>
+          {quota.is_paused && (
+            <p className="text-xs text-amber-200">
+              Daily quota cooldown active — auto-resumes in ~{Math.max(1, Math.round(quota.resume_in_seconds / 60))} min. {quota.last_error}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Hardware Diagnostics */}
       {hw && (

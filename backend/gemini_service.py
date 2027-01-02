@@ -16,6 +16,7 @@ from .config import (
     get_gemini_api_key,
     get_gemini_model,
 )
+from .gemini_queue import QuotaExhaustedError, gemini_queue
 
 logger = logging.getLogger(__name__)
 
@@ -207,16 +208,21 @@ def _build_viral_prompt(
     scope = (
         f"this video segment (length {len_str}, timestamps 00:00 to {len_str})"
         if is_video_part
-        else f"this full video transcript (total length {len_str})"
+        else f"this video transcript (total length {len_str})"
     )
     transcript_block = (
         f"\n\nTIMESTAMPED TRANSCRIPT:\n{transcript_snippet}"
         if transcript_snippet.strip()
         else ""
     )
+    count_instruction = (
+        "Extract EVERY valuable, unique, non-overlapping viral moment you find (do NOT artificially limit to 5 or 10 clips — include every genuinely engaging moment!)."
+        if max_clips <= 0
+        else f"Pick UP TO {max_clips} of the strongest standalone viral moments."
+    )
 
     return f"""You are a fast, sharp short-form viral video editor for YouTube Shorts, Instagram Reels, and Facebook Reels.
-Analyze {scope} and pick UP TO {max_clips} of the strongest standalone viral moments.
+Analyze {scope} and {count_instruction}
 
 PRIORITY FOCUS:
 {focus}
@@ -240,53 +246,39 @@ def _call_generate_content(
     model: str,
     contents: Any,
     cancel_check: Callable[[], bool] | None = None,
+    status_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     from google.genai import types
 
-    last_err: Exception | None = None
-    for attempt in range(2):
-        if cancel_check and cancel_check():
-            raise RuntimeError("CANCELLED")
-        try:
-            resp = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ClipAnalysisResponse,
-                    temperature=0.4,
-                ),
-            )
-            raw_text = (resp.text or "").strip()
-            if not raw_text:
-                raise RuntimeError("Empty response from Gemini model.")
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict):
-                clips_raw = parsed.get("clips", [])
-            elif isinstance(parsed, list):
-                clips_raw = parsed
-            else:
-                clips_raw = []
-            return clips_raw if isinstance(clips_raw, list) else []
-        except RuntimeError as exc:
-            if str(exc) == "CANCELLED":
-                raise
-            last_err = exc
-        except Exception as exc:
-            last_err = exc
-            code, _ = classify_gemini_error(exc)
-            if code in ("invalid_api_key", "model_unavailable", "unsupported_video", "quota_exceeded"):
-                raise
-            if attempt == 0:
-                logger.warning("Gemini call failed (%s); retrying once in 3s...", exc)
-                for _ in range(3):
-                    if cancel_check and cancel_check():
-                        raise RuntimeError("CANCELLED")
-                    time.sleep(1)
+    def _invoke() -> list[dict[str, Any]]:
+        resp = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ClipAnalysisResponse,
+                temperature=0.35,
+            ),
+        )
+        raw_text = (resp.text or "").strip()
+        if not raw_text:
+            raise RuntimeError("Empty response from Gemini model.")
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict):
+            clips_raw = parsed.get("clips", [])
+        elif isinstance(parsed, list):
+            clips_raw = parsed
+        else:
+            clips_raw = []
+        return clips_raw if isinstance(clips_raw, list) else []
 
-    if last_err:
-        raise last_err
-    return []
+    return gemini_queue.execute(
+        _invoke,
+        max_retries=5,
+        base_delay=2.0,
+        cancel_check=cancel_check,
+        status_cb=status_cb,
+    )
 
 
 def analyze_youtube_url_direct(
@@ -299,6 +291,7 @@ def analyze_youtube_url_direct(
     transcript_snippet: str = "",
     model_name: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    status_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Analyze a public/authorized YouTube URL DIRECTLY inside Gemini without downloading
@@ -326,7 +319,7 @@ def analyze_youtube_url_direct(
         types.Part.from_uri(file_uri=youtube_url, mime_type="video/mp4"),
         prompt,
     ]
-    return _call_generate_content(client, model, contents, cancel_check=cancel_check)
+    return _call_generate_content(client, model, contents, cancel_check=cancel_check, status_cb=status_cb)
 
 
 def analyze_transcript_fast(
@@ -338,6 +331,7 @@ def analyze_transcript_fast(
     focus_prompt: str,
     model_name: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    status_cb: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Single-shot ultra-fast viral clip detection from timestamped transcript (typically 3-10 seconds)."""
     from google import genai
@@ -357,7 +351,7 @@ def analyze_transcript_fast(
         transcript_snippet=transcript_text,
         is_video_part=False,
     )
-    return _call_generate_content(client, model, prompt, cancel_check=cancel_check)
+    return _call_generate_content(client, model, prompt, cancel_check=cancel_check, status_cb=status_cb)
 
 
 def analyze_video_chunk(
@@ -415,7 +409,7 @@ def analyze_video_chunk(
 
         if status_cb:
             status_cb(f"Gemini ({model}) finding viral moments...")
-        return _call_generate_content(client, model, [uploaded, prompt], cancel_check=cancel_check)
+        return _call_generate_content(client, model, [uploaded, prompt], cancel_check=cancel_check, status_cb=status_cb)
     finally:
         try:
             client.files.delete(name=uploaded.name)

@@ -16,6 +16,8 @@ export function PublishYouTubeModal({ clip, onClose, onPublished }: PublishYouTu
   const [hashtagsText, setHashtagsText] = useState('')
   const [privacy, setPrivacy] = useState<'private' | 'unlisted' | 'public'>('private')
   const [madeForKids, setMadeForKids] = useState(false)
+  const [scheduleAt, setScheduleAt] = useState('')
+  const [forceReupload, setForceReupload] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState<YouTubePublishResult | null>(null)
@@ -46,12 +48,15 @@ export function PublishYouTubeModal({ clip, onClose, onPublished }: PublishYouTu
         .split(/[\s,]+/)
         .map((t) => t.trim())
         .filter(Boolean)
+      const isoSchedule = scheduleAt ? new Date(scheduleAt).toISOString() : undefined
       const res = await api.publishClipToYouTube(clip.id, {
         title: title.trim(),
         description: description.trim(),
         hashtags: tags,
-        privacy_status: privacy,
+        privacy_status: isoSchedule ? 'private' : privacy,
         made_for_kids: madeForKids,
+        publish_at: isoSchedule,
+        force_reupload: forceReupload,
       })
       setResult(res)
       if (res.clip) onPublished(res.clip)
@@ -182,6 +187,29 @@ export function PublishYouTubeModal({ clip, onClose, onPublished }: PublishYouTu
                     className="accent-purple-500 w-4 h-4"
                   />
                   Made for kids
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-zinc-300">
+                    Schedule Publish (optional)
+                  </span>
+                  <input
+                    type="datetime-local"
+                    value={scheduleAt}
+                    onChange={(e) => setScheduleAt(e.target.value)}
+                    className="w-full rounded-xl bg-[#07090F] border border-white/[0.1] px-3 py-2 text-xs text-white"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-2 pt-5 text-xs text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={forceReupload}
+                    onChange={(e) => setForceReupload(e.target.checked)}
+                    className="accent-purple-500 w-4 h-4"
+                  />
+                  Allow re-upload (if already posted)
                 </label>
               </div>
 

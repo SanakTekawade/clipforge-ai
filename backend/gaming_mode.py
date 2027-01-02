@@ -13,6 +13,7 @@ from .video_processor import (
     _run_ffmpeg_cancelable,
     detect_keep_segments,
     extract_thumbnail,
+    get_encoder_args,
     get_video_info,
 )
 
@@ -616,8 +617,10 @@ def render_gaming_clip(
     subtitle_style: dict[str, Any] | None = None,
     hook_text: str = "",
     use_gpu: bool = True,
+    render_preset: str = "balanced",
     video_info: dict[str, Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float, str, float], None] | None = None,
 ) -> dict[str, Any]:
     """
     Render a professional 9:16 vertical gaming split-screen Short:
@@ -804,18 +807,9 @@ def render_gaming_clip(
     filter_complex = ";".join(filter_parts)
 
     nvenc = bool(use_gpu and hw.get("nvenc_available"))
-    codec_args = (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-pix_fmt", "yuv420p"]
-        if nvenc
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
-    )
 
-    def _build_cmd(use_nvenc_flag: bool) -> list[str]:
-        enc = (
-            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-pix_fmt", "yuv420p"]
-            if use_nvenc_flag
-            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
-        )
+    def _build_cmd(use_nvenc_flag: bool) -> tuple[list[str], str]:
+        enc, enc_label = get_encoder_args(use_nvenc_flag, render_preset)
         c = [
             ffmpeg,
             "-y",
@@ -835,16 +829,28 @@ def render_gaming_clip(
         else:
             c.append("-an")
         c.extend([*enc, "-movflags", "+faststart", str(output_path)])
-        return c
+        return c, enc_label
 
+    cmd_main, enc_label = _build_cmd(nvenc)
     try:
-        _run_ffmpeg_cancelable(_build_cmd(nvenc), cancel_check=cancel_check)
+        _run_ffmpeg_cancelable(
+            cmd_main,
+            cancel_check=cancel_check,
+            total_duration=final_duration,
+            progress_cb=(lambda p, eta: progress_cb(p, enc_label, eta)) if progress_cb else None,
+        )
     except RuntimeError as exc:
         if str(exc) == "CANCELLED":
             raise
         if nvenc:
             logger.warning("Gaming NVENC failed (%s); falling back to libx264", exc)
-            _run_ffmpeg_cancelable(_build_cmd(False), cancel_check=cancel_check)
+            cmd_cpu, enc_label = _build_cmd(False)
+            _run_ffmpeg_cancelable(
+                cmd_cpu,
+                cancel_check=cancel_check,
+                total_duration=final_duration,
+                progress_cb=(lambda p, eta: progress_cb(p, enc_label, eta)) if progress_cb else None,
+            )
             nvenc = False
         else:
             raise

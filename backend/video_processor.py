@@ -563,23 +563,49 @@ def download_youtube_video(
     }
 
 
-def _run_ffmpeg_cancelable(cmd: list[str], cancel_check: Callable[[], bool] | None = None) -> str:
-    """Run FFmpeg with a non-blocking stderr reader thread so Windows pipes never stall."""
+def get_encoder_args(use_nvenc: bool, render_preset: str = "balanced") -> tuple[list[str], str]:
+    """Return optimal FFmpeg H.264 encoder args tuned for RTX 4050 NVENC or i5-13450HX CPU."""
+    preset = (render_preset or "balanced").lower()
+    if use_nvenc:
+        nv_map = {
+            "fast": (["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"], "h264_nvenc"),
+            "quality": (["-c:v", "h264_nvenc", "-preset", "p6", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-pix_fmt", "yuv420p"], "h264_nvenc"),
+            "balanced": (["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0", "-pix_fmt", "yuv420p"], "h264_nvenc"),
+        }
+        return nv_map.get(preset, nv_map["balanced"])
+    cpu_map = {
+        "fast": (["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
+        "quality": (["-c:v", "libx264", "-preset", "medium", "-crf", "19", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
+        "balanced": (["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
+    }
+    return cpu_map.get(preset, cpu_map["balanced"])
+
+
+def _run_ffmpeg_cancelable(
+    cmd: list[str],
+    cancel_check: Callable[[], bool] | None = None,
+    total_duration: float = 0.0,
+    progress_cb: Callable[[float, float], None] | None = None,
+) -> str:
+    """Run FFmpeg with non-blocking stderr reader thread, instant cancel, and optional real progress/ETA."""
     import collections
     import threading
+    import time as _time
 
-    full_cmd = [cmd[0], "-hide_banner", "-loglevel", "warning", *cmd[1:]]
+    extra_prog = ["-progress", "pipe:1", "-nostats"] if (progress_cb and total_duration > 0) else []
+    full_cmd = [cmd[0], "-hide_banner", "-loglevel", "warning", *extra_prog, *cmd[1:]]
     proc = subprocess.Popen(
         full_cmd,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if extra_prog else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         errors="ignore",
         bufsize=1,
     )
     tail: collections.deque[str] = collections.deque(maxlen=60)
+    t_start = _time.time()
 
-    def _drain() -> None:
+    def _drain_err() -> None:
         assert proc.stderr is not None
         try:
             for line in proc.stderr:
@@ -587,8 +613,28 @@ def _run_ffmpeg_cancelable(cmd: list[str], cancel_check: Callable[[], bool] | No
         except Exception:
             pass
 
-    reader = threading.Thread(target=_drain, daemon=True)
-    reader.start()
+    def _drain_out() -> None:
+        if not proc.stdout or not progress_cb or total_duration <= 0:
+            return
+        try:
+            for line in proc.stdout:
+                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                    val_str = line.split("=", 1)[1].strip()
+                    if val_str.isdigit():
+                        sec = float(val_str) / 1_000_000.0
+                        pct = max(0.0, min(0.99, sec / total_duration))
+                        elapsed = _time.time() - t_start
+                        eta = (elapsed / pct - elapsed) if pct > 0.04 else 0.0
+                        progress_cb(pct, max(0.0, eta))
+        except Exception:
+            pass
+
+    err_reader = threading.Thread(target=_drain_err, daemon=True)
+    err_reader.start()
+    out_reader = None
+    if extra_prog:
+        out_reader = threading.Thread(target=_drain_out, daemon=True)
+        out_reader.start()
 
     while True:
         if cancel_check and cancel_check():
@@ -600,10 +646,14 @@ def _run_ffmpeg_cancelable(cmd: list[str], cancel_check: Callable[[], bool] | No
             raise RuntimeError("CANCELLED")
         try:
             ret = proc.wait(timeout=0.35)
-            reader.join(timeout=2.0)
+            err_reader.join(timeout=2.0)
+            if out_reader:
+                out_reader.join(timeout=1.0)
             full_err = "".join(tail)
             if ret != 0:
                 raise RuntimeError(f"FFmpeg failed (code {ret}): {full_err[-600:]}")
+            if progress_cb:
+                progress_cb(1.0, 0.0)
             return full_err
         except subprocess.TimeoutExpired:
             continue
@@ -913,8 +963,10 @@ def render_clip(
     subtitle_style: dict[str, Any] | None = None,
     hook_text: str = "",
     use_gpu: bool = True,
+    render_preset: str = "balanced",
     video_info: dict[str, Any] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float, str, float], None] | None = None,
 ) -> dict[str, Any]:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -1076,13 +1128,48 @@ def render_clip(
 
     filter_complex = ";".join(filter_parts)
 
-    # 4. Encoder selection (NVIDIA RTX 4050 NVENC with CPU fallback)
-    nvenc = bool(use_gpu and hw.get("nvenc_available"))
-    codec_args = (
-        ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "22", "-pix_fmt", "yuv420p"]
-        if nvenc
-        else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+    # 3.5 FAST STREAM-COPY PATH (zero re-encoding when no visual/subtitle/silence changes needed!)
+    can_stream_copy = (
+        aspect_ratio == "original"
+        and layout in ("original", "crop")
+        and zoom <= 1.01
+        and not applied_silence_removal
+        and not (ass_path and ass_path.exists())
     )
+    if can_stream_copy:
+        copy_cmd = [
+            ffmpeg, "-y",
+            "-ss", f"{start_sec:.3f}",
+            "-t", f"{clip_len:.3f}",
+            "-i", str(source_path),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+        try:
+            _run_ffmpeg_cancelable(
+                copy_cmd,
+                cancel_check=cancel_check,
+                total_duration=clip_len,
+                progress_cb=(lambda p, eta: progress_cb(p, "stream_copy", eta)) if progress_cb else None,
+            )
+            extract_thumbnail(output_path, thumbnail_path, at_sec=min(1.5, clip_len / 3.0))
+            return {
+                "file_path": str(output_path),
+                "thumbnail_path": str(thumbnail_path) if thumbnail_path.exists() else "",
+                "duration": round(clip_len, 2),
+                "width": src_w,
+                "height": src_h,
+                "encoder": "stream_copy",
+                "silence_removed": False,
+                "subtitles_burned": False,
+            }
+        except Exception as exc:
+            logger.warning("Stream-copy fallback to full encode: %s", exc)
+
+    # 4. Encoder selection (NVIDIA RTX 4050 NVENC with CPU fallback + preset tuning)
+    nvenc = bool(use_gpu and hw.get("nvenc_available"))
+    codec_args, enc_name = get_encoder_args(nvenc, render_preset)
 
     cmd = [
         ffmpeg,
@@ -1105,12 +1192,18 @@ def render_clip(
     cmd.extend([*codec_args, "-movflags", "+faststart", str(output_path)])
 
     try:
-        _run_ffmpeg_cancelable(cmd, cancel_check=cancel_check)
+        _run_ffmpeg_cancelable(
+            cmd,
+            cancel_check=cancel_check,
+            total_duration=final_duration,
+            progress_cb=(lambda p, eta: progress_cb(p, enc_name, eta)) if progress_cb else None,
+        )
     except RuntimeError as exc:
         if str(exc) == "CANCELLED":
             raise
         if nvenc:
             logger.warning("NVENC render failed (%s); falling back to libx264 CPU", exc)
+            cpu_args, enc_name = get_encoder_args(False, render_preset)
             cpu_cmd = [
                 ffmpeg,
                 "-y",
@@ -1129,22 +1222,13 @@ def render_clip(
                 cpu_cmd.extend(["-map", a_in, "-c:a", "aac", "-b:a", "160k", "-ar", "48000"])
             else:
                 cpu_cmd.append("-an")
-            cpu_cmd.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "21",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-movflags",
-                    "+faststart",
-                    str(output_path),
-                ]
+            cpu_cmd.extend([*cpu_args, "-movflags", "+faststart", str(output_path)])
+            _run_ffmpeg_cancelable(
+                cpu_cmd,
+                cancel_check=cancel_check,
+                total_duration=final_duration,
+                progress_cb=(lambda p, eta: progress_cb(p, enc_name, eta)) if progress_cb else None,
             )
-            _run_ffmpeg_cancelable(cpu_cmd, cancel_check=cancel_check)
             nvenc = False
         else:
             raise

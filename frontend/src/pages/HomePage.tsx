@@ -178,6 +178,7 @@ export function HomePage({
                 aria-label="Number of clips"
                 className="rounded-xl bg-[#0C0F19] border border-white/[0.08] px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-purple-500/50"
               >
+                <option value={0}>All Best Moments (Max)</option>
                 {[5, 10, 15, 20, 30].map((n) => (
                   <option key={n} value={n}>
                     Up to {n} clips

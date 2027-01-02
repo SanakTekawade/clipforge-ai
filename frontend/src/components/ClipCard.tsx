@@ -1,5 +1,6 @@
 import {
   Check,
+  CheckSquare,
   Clock,
   Copy,
   Download,
@@ -8,6 +9,7 @@ import {
   Pause,
   Play,
   Sparkles,
+  Square,
   Trash2,
   Youtube,
 } from 'lucide-react'
@@ -20,9 +22,18 @@ interface ClipCardProps {
   onEdit: (clip: Clip) => void
   onDelete: (clip: Clip) => void
   onPublishYouTube?: (clip: Clip) => void
+  selected?: boolean
+  onToggleSelect?: (clip: Clip) => void
 }
 
-export function ClipCard({ clip, onEdit, onDelete, onPublishYouTube }: ClipCardProps) {
+export function ClipCard({
+  clip,
+  onEdit,
+  onDelete,
+  onPublishYouTube,
+  selected = false,
+  onToggleSelect,
+}: ClipCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [playing, setPlaying] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -62,7 +73,13 @@ export function ClipCard({ clip, onEdit, onDelete, onPublishYouTube }: ClipCardP
       : 'aspect-[9/16]'
 
   return (
-    <article className="group flex flex-col rounded-2xl bg-[#111420] border border-white/[0.07] hover:border-purple-500/40 overflow-hidden transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-purple-950/30">
+    <article
+      className={`group flex flex-col rounded-2xl bg-[#111420] border overflow-hidden transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-purple-950/30 ${
+        selected
+          ? 'border-purple-400/80 ring-1 ring-purple-500/40'
+          : 'border-white/[0.07] hover:border-purple-500/40'
+      }`}
+    >
       {/* Video Preview */}
       <div className={`relative w-full ${aspectClass} bg-black overflow-hidden`}>
         {videoSrc ? (
@@ -85,16 +102,39 @@ export function ClipCard({ clip, onEdit, onDelete, onPublishYouTube }: ClipCardP
         )}
 
         {/* Top Badges */}
-        <div className="absolute top-3 inset-x-3 flex items-center justify-between pointer-events-none">
-          <span
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold border backdrop-blur-md ${scoreColor(
-              clip.score,
-            )}`}
-          >
-            <Sparkles className="w-3 h-3" />
-            {clip.score}
-          </span>
-          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold bg-black/70 text-zinc-100 border border-white/10 backdrop-blur-md">
+        <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {onToggleSelect && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onToggleSelect(clip)
+                }}
+                aria-label={selected ? 'Deselect clip' : 'Select clip for bulk upload'}
+                className={`p-1 rounded-lg backdrop-blur-md border transition-colors ${
+                  selected
+                    ? 'bg-purple-600/90 border-purple-400 text-white'
+                    : 'bg-black/65 border-white/20 text-zinc-200 hover:bg-black/85'
+                }`}
+              >
+                {selected ? (
+                  <CheckSquare className="w-3.5 h-3.5" />
+                ) : (
+                  <Square className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold border backdrop-blur-md pointer-events-none ${scoreColor(
+                clip.score,
+              )}`}
+            >
+              <Sparkles className="w-3 h-3" />
+              {clip.score}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold bg-black/70 text-zinc-100 border border-white/10 backdrop-blur-md pointer-events-none">
             <Clock className="w-3 h-3 text-purple-300" />
             {formatTime(clip.duration)}
           </span>

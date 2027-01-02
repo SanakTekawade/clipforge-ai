@@ -282,6 +282,9 @@ def upload_short_to_youtube(
     hashtags: list[str] | None = None,
     privacy_status: str = "private",
     made_for_kids: bool = False,
+    publish_at: str | None = None,
+    progress_cb: Any | None = None,
+    max_retries: int = 3,
 ) -> dict[str, Any]:
     if not file_path.exists():
         raise FileNotFoundError("Clip MP4 file not found on disk.")
@@ -313,37 +316,66 @@ def upload_short_to_youtube(
     if priv not in ("private", "unlisted", "public"):
         priv = "private"
 
+    status_block: dict[str, Any] = {
+        "privacyStatus": priv,
+        "selfDeclaredMadeForKids": bool(made_for_kids),
+    }
+    clean_publish_at = (publish_at or "").strip()
+    if clean_publish_at:
+        # YouTube Data API v3 requires privacyStatus='private' when scheduling publishAt
+        status_block["privacyStatus"] = "private"
+        status_block["publishAt"] = clean_publish_at
+        priv = "private"
+
     body = {
         "snippet": {
             "title": clean_title,
             "description": full_desc,
             "tags": _build_tags(hashtags),
-            "categoryId": "22",  # People & Blogs (universal safe default)
+            "categoryId": "22",
         },
-        "status": {
-            "privacyStatus": priv,
-            "selfDeclaredMadeForKids": bool(made_for_kids),
-        },
+        "status": status_block,
     }
 
-    try:
-        yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
-        media = MediaFileUpload(str(file_path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
-        req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            yt = build("youtube", "v3", credentials=creds, cache_discovery=False)
+            media = MediaFileUpload(str(file_path), mimetype="video/mp4", chunksize=2 * 1024 * 1024, resumable=True)
+            req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
 
-        response = None
-        while response is None:
-            _status, response = req.next_chunk()
+            response = None
+            while response is None:
+                status, response = req.next_chunk()
+                if status and progress_cb:
+                    progress_cb(min(99.0, float(status.progress()) * 100.0))
 
-        vid_id = str(response.get("id") or "")
-        return {
-            "ok": True,
-            "video_id": vid_id,
-            "title": clean_title,
-            "privacy_status": priv,
-            "url": f"https://www.youtube.com/shorts/{vid_id}",
-            "studio_url": f"https://studio.youtube.com/video/{vid_id}/edit",
-        }
-    except Exception as exc:
-        code, msg = classify_youtube_upload_error(exc)
-        raise RuntimeError(f"{code}: {msg}") from exc
+            if progress_cb:
+                progress_cb(100.0)
+            vid_id = str(response.get("id") or "")
+            return {
+                "ok": True,
+                "video_id": vid_id,
+                "title": clean_title,
+                "privacy_status": priv,
+                "publish_at": clean_publish_at,
+                "url": f"https://www.youtube.com/shorts/{vid_id}",
+                "studio_url": f"https://studio.youtube.com/video/{vid_id}/edit",
+            }
+        except Exception as exc:
+            last_exc = exc
+            code, msg = classify_youtube_upload_error(exc)
+            # Never retry permanent quota/auth/config errors
+            if code in ("quota_exceeded", "upload_limit_exceeded", "token_expired", "api_not_enabled"):
+                raise RuntimeError(f"{code}: {msg}") from exc
+            if attempt < max_retries - 1:
+                wait_s = 2 ** (attempt + 1)
+                logger.warning("YouTube upload transient error (attempt %d/%d): %s — retrying in %ds", attempt + 1, max_retries, exc, wait_s)
+                time.sleep(wait_s)
+                continue
+            raise RuntimeError(f"{code}: {msg}") from exc
+
+    if last_exc:
+        code, msg = classify_youtube_upload_error(last_exc)
+        raise RuntimeError(f"{code}: {msg}") from last_exc
+    raise RuntimeError("youtube_api_error: Upload did not complete.")

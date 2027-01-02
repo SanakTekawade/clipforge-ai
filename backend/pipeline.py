@@ -12,6 +12,7 @@ from typing import Any
 
 from . import database as db
 from .config import PROJECTS_DIR, get_gemini_api_key, get_gemini_model
+from .gemini_queue import QuotaExhaustedError
 from .gemini_service import (
     DEFAULT_FOCUS_PROMPT,
     DEFAULT_GAMING_FOCUS_PROMPT,
@@ -90,6 +91,28 @@ def start_project_job(project_id: str) -> None:
     ev.clear()
     t = threading.Thread(target=_run_pipeline, args=(project_id,), daemon=True)
     t.start()
+
+
+def start_batch_projects(project_ids: list[str]) -> None:
+    """Process multiple YouTube URL projects sequentially in one worker thread to respect RAM/CPU/API quota."""
+    def _runner() -> None:
+        for pid in project_ids:
+            ev = _get_cancel_event(pid)
+            ev.clear()
+            _run_pipeline(pid)
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def resume_paused_quota_projects() -> list[str]:
+    paused = db.list_paused_quota_projects()
+    resumed: list[str] = []
+    for p in paused:
+        pid = p["id"]
+        db.update_project(pid, status="queued", stage="validating", stage_detail="Resuming after quota reset...", error="", error_code="")
+        resumed.append(pid)
+    if resumed:
+        start_batch_projects(resumed)
+    return resumed
 
 
 def _parse_quality_height(quality: str) -> int:
@@ -194,7 +217,11 @@ def _run_pipeline(project_id: str) -> None:
         quality = str(settings.get("quality") or app_settings.get("default_quality") or "1080p")
         max_height = _parse_quality_height(quality)
         model = str(settings.get("model") or get_gemini_model())
-        max_clips = max(1, min(30, int(settings.get("max_clips", 10))))
+        # max_clips == 0 means "Generate All Best Moments" (no artificial fixed cap!)
+        raw_max_clips = int(settings.get("max_clips", 10))
+        generate_all_mode = raw_max_clips <= 0
+        max_clips = 0 if generate_all_mode else max(1, min(60, raw_max_clips))
+        render_preset = str(settings.get("render_preset") or app_settings.get("render_preset") or "balanced").lower()
         min_dur = max(5, int(settings.get("min_duration", 30)))
         max_dur = max(min_dur + 5, int(settings.get("max_duration", 60)))
         gaming_mode = bool(settings.get("gaming_mode", False))
@@ -309,6 +336,7 @@ def _run_pipeline(project_id: str) -> None:
 
             candidates: list[dict[str, Any]] = []
             if cached and cached.get("candidates"):
+                db.increment_api_usage(cache_hits=1)
                 _stage(
                     project_id,
                     "finding_moments",
@@ -404,10 +432,11 @@ def _run_pipeline(project_id: str) -> None:
                         total_length=total_dur,
                         min_dur=min_dur,
                         max_dur=max_dur,
-                        max_clips=max(max_clips, 8),
+                        max_clips=0 if generate_all_mode else max(max_clips, 8),
                         focus_prompt=focus_prompt,
                         model_name=model,
                         cancel_check=cancelled,
+                        status_cb=lambda msg: _stage(project_id, "finding_moments", 56, msg),
                     )
                     for c in raw_clips:
                         norm = _normalize_candidate(c, 0.0, total_dur, max_dur)
@@ -418,12 +447,12 @@ def _run_pipeline(project_id: str) -> None:
                     db.save_cached_analysis(cache_key, source_hash, model, transcript_segments, candidates)
 
             # Save ALL ranked candidates so the interactive AI Best Moment Timeline can reuse them
-            all_ranked = deduplicate_and_rank(candidates, max_clips=30)
+            all_ranked = deduplicate_and_rank(candidates, max_clips=60)
             db.update_project(project_id, candidates=all_ranked)
 
-            # Rank clips
+            # Rank clips (max_clips == 0 means "Generate All Best Moments")
             _stage(project_id, "ranking", 66, f"Ranking and deduplicating {len(candidates)} candidate moments...")
-            picked = all_ranked[:max_clips]
+            picked = all_ranked if generate_all_mode else all_ranked[:max_clips]
             if not picked:
                 raise RuntimeError(
                     "no_clips_found: No strong standalone viral moments were found for the selected duration range."
@@ -543,8 +572,15 @@ def _run_pipeline(project_id: str) -> None:
                             subtitle_style=sub_style,
                             hook_text=cand.get("hook", ""),
                             use_gpu=use_gpu,
+                            render_preset=render_preset,
                             video_info=seg_info,
                             cancel_check=cancelled,
+                            progress_cb=lambda p, enc, eta, _i=i, _b=pct_base, _t=cand["title"][:28]: _stage(
+                                project_id,
+                                "rendering",
+                                _b + (12 + p * 15) / total_picked,
+                                f"Rendering gaming clip {_i}/{total_picked} [{enc}] · {int(p*100)}%" + (f" · ~{int(eta)}s left" if eta >= 1 else ""),
+                            ),
                         )
                         clip_aspect_saved = "9:16"
                         clip_layout_saved = "smart_crop"
@@ -571,8 +607,15 @@ def _run_pipeline(project_id: str) -> None:
                             subtitle_style=sub_style,
                             hook_text=cand.get("hook", ""),
                             use_gpu=use_gpu,
+                            render_preset=render_preset,
                             video_info=seg_info,
                             cancel_check=cancelled,
+                            progress_cb=lambda p, enc, eta, _i=i, _b=pct_base, _t=cand["title"][:28]: _stage(
+                                project_id,
+                                "rendering",
+                                _b + (12 + p * 15) / total_picked,
+                                f"Rendering clip {_i}/{total_picked} [{enc}] · {int(p*100)}%" + (f" · ~{int(eta)}s left" if eta >= 1 else ""),
+                            ),
                         )
                         clip_aspect_saved = aspect_ratio
                         clip_layout_saved = layout
@@ -822,10 +865,10 @@ def _run_pipeline(project_id: str) -> None:
             if cache_enabled and candidates:
                 db.save_cached_analysis(cache_key, source_hash, model, transcript_segments, candidates)
 
-        all_ranked_b = deduplicate_and_rank(candidates, max_clips=30)
+        all_ranked_b = deduplicate_and_rank(candidates, max_clips=60)
         db.update_project(project_id, candidates=all_ranked_b)
         _stage(project_id, "ranking", 66, f"Ranking and deduplicating {len(candidates)} candidate moments...")
-        picked = all_ranked_b[:max_clips]
+        picked = all_ranked_b if generate_all_mode else all_ranked_b[:max_clips]
         if not picked:
             raise RuntimeError(
                 "no_clips_found: No strong standalone viral moments were found for the selected duration range."
@@ -885,8 +928,15 @@ def _run_pipeline(project_id: str) -> None:
                     subtitle_style=sub_style,
                     hook_text=cand.get("hook", ""),
                     use_gpu=use_gpu,
+                    render_preset=render_preset,
                     video_info=info,
                     cancel_check=cancelled,
+                    progress_cb=lambda p, enc, eta, _i=i, _b=pct_base: _stage(
+                        project_id,
+                        "rendering",
+                        _b + (9 + p * 18) / total_picked,
+                        f"Rendering clip {_i}/{total_picked} [{enc}] · {int(p*100)}%" + (f" · ~{int(eta)}s left" if eta >= 1 else ""),
+                    ),
                 )
                 clip_aspect_saved = "9:16"
                 clip_layout_saved = "smart_crop"
@@ -915,8 +965,15 @@ def _run_pipeline(project_id: str) -> None:
                     subtitle_style=sub_style,
                     hook_text=cand.get("hook", ""),
                     use_gpu=use_gpu,
+                    render_preset=render_preset,
                     video_info=info,
                     cancel_check=cancelled,
+                    progress_cb=lambda p, enc, eta, _i=i, _b=pct_base: _stage(
+                        project_id,
+                        "rendering",
+                        _b + (9 + p * 18) / total_picked,
+                        f"Rendering clip {_i}/{total_picked} [{enc}] · {int(p*100)}%" + (f" · ~{int(eta)}s left" if eta >= 1 else ""),
+                    ),
                 )
                 clip_aspect_saved = aspect_ratio
                 clip_layout_saved = layout
@@ -966,6 +1023,16 @@ def _run_pipeline(project_id: str) -> None:
             error="",
             error_code="",
         )
+    except QuotaExhaustedError as exc:
+        db.update_project(
+            project_id,
+            status="paused_quota",
+            stage="paused_quota",
+            stage_detail="Paused — daily Gemini quota reached (progress saved, auto-resumes on reset)",
+            error=str(exc)[:500],
+            error_code="quota_exhausted",
+        )
+        return
     except Exception as exc:
         msg = str(exc)
         if msg == "CANCELLED" or cancelled():

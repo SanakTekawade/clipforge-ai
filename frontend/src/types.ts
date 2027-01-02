@@ -129,9 +129,41 @@ export interface YouTubePublishResult {
   video_id: string
   title: string
   privacy_status: string
+  publish_at?: string
   url: string
   studio_url: string
   clip: Clip
+}
+
+export interface YouTubeUploadRecord {
+  id: string
+  clip_id: string
+  project_id: string
+  title: string
+  video_id: string
+  url: string
+  privacy_status: string
+  publish_at: string
+  status: 'queued' | 'uploading' | 'completed' | 'failed'
+  progress: number
+  error: string
+  created_at: number
+  updated_at: number
+}
+
+export interface GeminiQuotaSnapshot {
+  date_key: string
+  requests: number
+  cache_hits: number
+  errors_429: number
+  errors_503: number
+  retries: number
+  paused_until: number
+  last_error: string
+  active_calls: number
+  waiting_calls: number
+  is_paused: boolean
+  resume_in_seconds: number
 }
 
 export interface GamingSettings {
@@ -229,6 +261,7 @@ export interface AppPreferences {
   default_quality: VideoQuality
   default_aspect_ratio: AspectRatio
   default_layout: LayoutMode
+  render_preset?: 'fast' | 'balanced' | 'quality'
   use_gpu: boolean
   enable_subtitles: boolean
   enable_silence_removal: boolean

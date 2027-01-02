@@ -130,6 +130,25 @@ export function HighlightTimeline({ project, onGenerated }: HighlightTimelinePro
     }
   }
 
+  const generateAllBest = async () => {
+    if (candidates.length === 0) return
+    setGenerating(true)
+    setError('')
+    setMessage('')
+    try {
+      const res = await api.generateFromMoments(
+        project.id,
+        candidates.map((c) => ({ ...c }) as unknown as Record<string, unknown>),
+      )
+      setMessage(`Generated all ${res.created} best moment clip(s) from cached analysis!`)
+      onGenerated()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Generate all failed')
+    } finally {
+      setGenerating(false)
+    }
+  }
+
   if (candidates.length === 0) return null
 
   return (
@@ -177,6 +196,16 @@ export function HighlightTimeline({ project, onGenerated }: HighlightTimelinePro
             <option value="score">Sort: Viral Score</option>
             <option value="time">Sort: Timeline</option>
           </select>
+
+          <button
+            type="button"
+            disabled={generating}
+            onClick={generateAllBest}
+            className="ml-1 glow-btn px-3 py-1 rounded-lg text-[11px] font-bold text-white flex items-center gap-1 disabled:opacity-60"
+          >
+            {generating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+            Generate All Best Moments ({candidates.length})
+          </button>
         </div>
       </div>
 

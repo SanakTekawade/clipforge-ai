@@ -220,10 +220,66 @@ export const api = {
       hashtags: string[]
       privacy_status: 'private' | 'unlisted' | 'public'
       made_for_kids: boolean
+      publish_at?: string
+      force_reupload?: boolean
     },
   ): Promise<import('./types').YouTubePublishResult> {
     return handleJson(
       await fetch(`/api/clips/${encodeURIComponent(clipId)}/publish-youtube`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    )
+  },
+
+  async listYouTubeUploads(limit = 50): Promise<import('./types').YouTubeUploadRecord[]> {
+    return handleJson(await fetch(`/api/youtube/uploads?limit=${limit}`))
+  },
+
+  async bulkUploadYouTube(payload: {
+    items: Array<{
+      clip_id: string
+      title?: string
+      description?: string
+      hashtags?: string[]
+      privacy_status?: 'private' | 'unlisted' | 'public'
+      made_for_kids?: boolean
+      publish_at?: string
+    }>
+    force_reupload?: boolean
+  }): Promise<{
+    queued: number
+    skipped: Array<{ clip_id: string; reason: string }>
+    uploads: import('./types').YouTubeUploadRecord[]
+  }> {
+    return handleJson(
+      await fetch('/api/youtube/bulk-upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    )
+  },
+
+  async getGeminiQuota(): Promise<import('./types').GeminiQuotaSnapshot> {
+    return handleJson(await fetch('/api/gemini/quota'))
+  },
+
+  async resumeGeminiQuota(): Promise<{
+    ok: boolean
+    resumed_projects: string[]
+    quota: import('./types').GeminiQuotaSnapshot
+  }> {
+    return handleJson(await fetch('/api/gemini/resume', { method: 'POST' }))
+  },
+
+  async createBatchProjects(payload: Record<string, unknown>): Promise<{
+    created: number
+    projects: Project[]
+  }> {
+    return handleJson(
+      await fetch('/api/projects/batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),

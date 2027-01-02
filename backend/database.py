@@ -121,6 +121,33 @@ def init_db() -> None:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS api_usage (
+                    date_key TEXT PRIMARY KEY,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    cache_hits INTEGER NOT NULL DEFAULT 0,
+                    errors_429 INTEGER NOT NULL DEFAULT 0,
+                    errors_503 INTEGER NOT NULL DEFAULT 0,
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    paused_until REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS youtube_uploads (
+                    id TEXT PRIMARY KEY,
+                    clip_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    video_id TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL DEFAULT '',
+                    privacy_status TEXT NOT NULL DEFAULT 'private',
+                    publish_at TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    progress REAL NOT NULL DEFAULT 0,
+                    error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             # Safe backward-compatible migration for existing databases
@@ -487,6 +514,7 @@ def get_app_settings() -> dict[str, Any]:
         "default_quality": "1080p",
         "default_aspect_ratio": "9:16",
         "default_layout": "smart_crop",
+        "render_preset": "balanced",  # fast | balanced | quality
         "use_gpu": True,
         "enable_subtitles": True,
         "enable_silence_removal": False,
@@ -500,8 +528,8 @@ def get_app_settings() -> dict[str, Any]:
             "outline_color": "#000000",
             "bg_box": False,
             "uppercase": True,
-            "position": "bottom",
-            "position_pct": 80,
+            "position": "auto",
+            "position_pct": 76,
             "words_per_line": 3,
             "highlight_keywords": True,
         },
@@ -527,3 +555,144 @@ def save_app_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 (k, json.dumps(v)),
             )
     return get_app_settings()
+
+
+def _today_key() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def get_api_usage() -> dict[str, Any]:
+    dk = _today_key()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM api_usage WHERE date_key=?", (dk,)).fetchone()
+    if not row:
+        return {
+            "date_key": dk,
+            "requests": 0,
+            "cache_hits": 0,
+            "errors_429": 0,
+            "errors_503": 0,
+            "retries": 0,
+            "paused_until": 0.0,
+            "last_error": "",
+        }
+    return dict(row)
+
+
+def increment_api_usage(
+    requests: int = 0,
+    cache_hits: int = 0,
+    errors_429: int = 0,
+    errors_503: int = 0,
+    retries: int = 0,
+    last_error: str = "",
+) -> None:
+    dk = _today_key()
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO api_usage (date_key) VALUES (?)", (dk,))
+        if last_error:
+            conn.execute(
+                """
+                UPDATE api_usage
+                SET requests = requests + ?,
+                    cache_hits = cache_hits + ?,
+                    errors_429 = errors_429 + ?,
+                    errors_503 = errors_503 + ?,
+                    retries = retries + ?,
+                    last_error = ?
+                WHERE date_key = ?
+                """,
+                (requests, cache_hits, errors_429, errors_503, retries, last_error, dk),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE api_usage
+                SET requests = requests + ?,
+                    cache_hits = cache_hits + ?,
+                    errors_429 = errors_429 + ?,
+                    errors_503 = errors_503 + ?,
+                    retries = retries + ?
+                WHERE date_key = ?
+                """,
+                (requests, cache_hits, errors_429, errors_503, retries, dk),
+            )
+
+
+def set_api_quota_pause(paused_until: float, last_error: str = "") -> None:
+    dk = _today_key()
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO api_usage (date_key) VALUES (?)", (dk,))
+        conn.execute(
+            "UPDATE api_usage SET paused_until=?, last_error=? WHERE date_key=?",
+            (float(paused_until), last_error, dk),
+        )
+
+
+def list_paused_quota_projects() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM projects WHERE status='paused_quota' ORDER BY created_at ASC"
+        ).fetchall()
+    return [p for p in (_row_to_project(r) for r in rows) if p is not None]
+
+
+def create_youtube_upload(record: dict[str, Any]) -> dict[str, Any]:
+    now = _now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO youtube_uploads (
+                id, clip_id, project_id, title, video_id, url,
+                privacy_status, publish_at, status, progress, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, '', ?, ?)
+            """,
+            (
+                record["id"],
+                record["clip_id"],
+                record.get("project_id", ""),
+                record.get("title", ""),
+                record.get("privacy_status", "private"),
+                record.get("publish_at", ""),
+                record.get("status", "queued"),
+                float(record.get("progress", 0)),
+                now,
+                now,
+            ),
+        )
+    return get_youtube_upload(record["id"])  # type: ignore[return-value]
+
+
+def update_youtube_upload(upload_id: str, **fields: Any) -> dict[str, Any] | None:
+    if not fields:
+        return get_youtube_upload(upload_id)
+    fields["updated_at"] = _now()
+    cols = ", ".join(f"{k}=?" for k in fields)
+    vals = list(fields.values()) + [upload_id]
+    with get_conn() as conn:
+        conn.execute(f"UPDATE youtube_uploads SET {cols} WHERE id=?", vals)
+    return get_youtube_upload(upload_id)
+
+
+def get_youtube_upload(upload_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM youtube_uploads WHERE id=?", (upload_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_youtube_uploads(limit: int = 50) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM youtube_uploads ORDER BY created_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def has_completed_youtube_upload(clip_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM youtube_uploads WHERE clip_id=? AND status='completed' AND video_id!='' ORDER BY updated_at DESC LIMIT 1",
+            (clip_id,),
+        ).fetchone()
+    return dict(row) if row else None

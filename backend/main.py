@@ -27,10 +27,13 @@ from .config import (
     update_env_values,
 )
 from .gemini_service import verify_api_key_and_model
+from .gemini_queue import gemini_queue
 from .pipeline import (
     cancel_project,
     generate_clips_from_moments,
     rerender_single_clip,
+    resume_paused_quota_projects,
+    start_batch_projects,
     start_project_job,
 )
 from .youtube_publisher import (
@@ -262,7 +265,7 @@ async def create_project(
     ql = quality.lower() if quality.lower() in ("720p", "1080p", "4k") else "1080p"
 
     settings = {
-        "max_clips": max(1, min(30, int(max_clips))),
+        "max_clips": 0 if int(max_clips) <= 0 else max(1, min(60, int(max_clips))),
         "min_duration": min_d,
         "max_duration": max_d,
         "aspect_ratio": ar,
@@ -509,6 +512,71 @@ def remove_clip(clip_id: str) -> dict[str, Any]:
     return {"deleted": True, "id": clip_id}
 
 
+@app.get("/api/gemini/quota")
+def get_gemini_quota() -> dict[str, Any]:
+    return gemini_queue.snapshot()
+
+
+@app.post("/api/gemini/resume")
+def resume_gemini_quota() -> dict[str, Any]:
+    db.set_api_quota_pause(0.0, "")
+    resumed = resume_paused_quota_projects()
+    return {"ok": True, "resumed_projects": resumed, "quota": gemini_queue.snapshot()}
+
+
+@app.post("/api/projects/batch")
+async def create_batch_projects(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    raw_urls = body.get("urls") or []
+    if isinstance(raw_urls, str):
+        raw_urls = [u.strip() for u in raw_urls.splitlines() if u.strip()]
+    valid_urls = [u.strip() for u in raw_urls if is_valid_youtube_url(str(u).strip())]
+    if not valid_urls:
+        raise HTTPException(status_code=400, detail="Enter at least one valid YouTube URL.")
+    if not get_gemini_api_key():
+        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not configured in Settings.")
+
+    max_clips_raw = int(body.get("max_clips", 0))
+    settings = {
+        "max_clips": 0 if max_clips_raw <= 0 else max(1, min(60, max_clips_raw)),
+        "min_duration": max(5, int(body.get("min_duration", 30))),
+        "max_duration": max(10, int(body.get("max_duration", 60))),
+        "aspect_ratio": str(body.get("aspect_ratio", "9:16")),
+        "layout": str(body.get("layout", "smart_crop")),
+        "quality": str(body.get("quality", "1080p")),
+        "render_preset": str(body.get("render_preset", "balanced")),
+        "focus_prompt": str(body.get("focus_prompt", "")).strip(),
+        "enable_subtitles": bool(body.get("enable_subtitles", True)),
+        "silence_removal": bool(body.get("silence_removal", False)),
+        "whisper_model": str(body.get("whisper_model", "base")),
+        "analysis_mode": str(body.get("analysis_mode", "fast")),
+        "gaming_mode": bool(body.get("gaming_mode", False)),
+        "gaming_settings": body.get("gaming_settings") or {},
+        "model": get_gemini_model(),
+        "subtitle_style": body.get("subtitle_style") or {},
+    }
+
+    created_ids: list[str] = []
+    created_projects: list[dict[str, Any]] = []
+    for u in valid_urls[:20]:
+        pid = f"proj_{uuid.uuid4().hex[:10]}"
+        (PROJECTS_DIR / pid).mkdir(parents=True, exist_ok=True)
+        p = db.create_project(
+            project_id=pid,
+            title=f"YouTube Batch ({pid[-5:]})",
+            source_type="youtube",
+            source_url=u,
+            source_hash="",
+            source_path="",
+            settings=settings,
+        )
+        created_ids.append(pid)
+        created_projects.append(p)
+
+    start_batch_projects(created_ids)
+    return {"created": len(created_ids), "projects": created_projects}
+
+
 @app.get("/api/youtube/status")
 def youtube_status() -> dict[str, Any]:
     return yt_get_auth_status()
@@ -620,6 +688,32 @@ async def publish_clip_youtube(clip_id: str, request: Request) -> dict[str, Any]
         tags = clip.get("hashtags") or []
     privacy_status = str(body.get("privacy_status") or "private").lower()
     made_for_kids = bool(body.get("made_for_kids", False))
+    publish_at = str(body.get("publish_at") or "").strip() or None
+    force_reupload = bool(body.get("force_reupload", False))
+
+    # Duplicate upload protection
+    if not force_reupload:
+        existing_up = db.has_completed_youtube_upload(clip_id)
+        if existing_up or clip.get("published_youtube_id"):
+            dup_url = clip.get("published_youtube_url") or (existing_up or {}).get("url") or ""
+            raise HTTPException(
+                status_code=409,
+                detail=f"This clip was already uploaded to YouTube ({dup_url}). Check 'Allow re-upload' if you intentionally want a duplicate.",
+            )
+
+    up_id = f"ytup_{uuid.uuid4().hex[:10]}"
+    db.create_youtube_upload(
+        {
+            "id": up_id,
+            "clip_id": clip_id,
+            "project_id": clip["project_id"],
+            "title": title,
+            "privacy_status": "private" if publish_at else privacy_status,
+            "publish_at": publish_at or "",
+            "status": "uploading",
+            "progress": 5,
+        }
+    )
 
     try:
         res = upload_short_to_youtube(
@@ -629,16 +723,110 @@ async def publish_clip_youtube(clip_id: str, request: Request) -> dict[str, Any]
             hashtags=tags,
             privacy_status=privacy_status,
             made_for_kids=made_for_kids,
+            publish_at=publish_at,
+            progress_cb=lambda pct: db.update_youtube_upload(up_id, progress=round(pct, 1)),
+        )
+        db.update_youtube_upload(
+            up_id,
+            video_id=res["video_id"],
+            url=res["url"],
+            status="completed",
+            progress=100,
         )
         updated = db.update_clip(
             clip_id,
             published_youtube_id=res["video_id"],
             published_youtube_url=res["url"],
         )
-        return {**res, "clip": updated}
+        return {**res, "upload_id": up_id, "clip": updated}
     except Exception as exc:
         msg = str(exc)
+        db.update_youtube_upload(up_id, status="failed", error=msg[:400])
         raise HTTPException(status_code=400, detail=msg)
+
+
+@app.get("/api/youtube/uploads")
+def list_youtube_upload_history(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+    return db.list_youtube_uploads(limit=limit)
+
+
+@app.post("/api/youtube/bulk-upload")
+async def bulk_upload_youtube(request: Request) -> dict[str, Any]:
+    import threading
+
+    body = await request.json()
+    items = body.get("items") or []
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="Select at least one clip to upload.")
+
+    force = bool(body.get("force_reupload", False))
+    queued_records: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    for it in items:
+        cid = str(it.get("clip_id") or "")
+        clip = db.get_clip(cid) if SAFE_ID_RE.match(cid) else None
+        if not clip or not Path(clip.get("file_path") or "").exists():
+            skipped.append({"clip_id": cid, "reason": "Clip file not found"})
+            continue
+        if not force and (clip.get("published_youtube_id") or db.has_completed_youtube_upload(cid)):
+            skipped.append({"clip_id": cid, "reason": "Already uploaded (duplicate prevented)"})
+            continue
+
+        pub_at = str(it.get("publish_at") or "").strip()
+        priv = "private" if pub_at else str(it.get("privacy_status") or "private").lower()
+        up_id = f"ytup_{uuid.uuid4().hex[:10]}"
+        rec = db.create_youtube_upload(
+            {
+                "id": up_id,
+                "clip_id": cid,
+                "project_id": clip["project_id"],
+                "title": str(it.get("title") or clip.get("youtube_title") or clip.get("title") or "Viral Short"),
+                "privacy_status": priv,
+                "publish_at": pub_at,
+                "status": "queued",
+                "progress": 0,
+            }
+        )
+        queued_records.append({**rec, "_meta": it, "_clip": clip})
+
+    def _run_bulk(records: list[dict[str, Any]]) -> None:
+        for r in records:
+            uid = r["id"]
+            it = r["_meta"]
+            cl = r["_clip"]
+            db.update_youtube_upload(uid, status="uploading", progress=2)
+            raw_tags = it.get("hashtags")
+            if isinstance(raw_tags, str):
+                tags = [t.strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()]
+            elif isinstance(raw_tags, list):
+                tags = [str(t) for t in raw_tags]
+            else:
+                tags = cl.get("hashtags") or []
+            try:
+                res = upload_short_to_youtube(
+                    file_path=Path(cl["file_path"]),
+                    title=r["title"],
+                    description=str(it.get("description") or cl.get("description") or cl.get("caption") or ""),
+                    hashtags=tags,
+                    privacy_status=r["privacy_status"],
+                    made_for_kids=bool(it.get("made_for_kids", False)),
+                    publish_at=r["publish_at"] or None,
+                    progress_cb=lambda pct, _u=uid: db.update_youtube_upload(_u, progress=round(pct, 1)),
+                )
+                db.update_youtube_upload(uid, video_id=res["video_id"], url=res["url"], status="completed", progress=100)
+                db.update_clip(cl["id"], published_youtube_id=res["video_id"], published_youtube_url=res["url"])
+            except Exception as exc:
+                db.update_youtube_upload(uid, status="failed", error=str(exc)[:400])
+
+    if queued_records:
+        threading.Thread(target=_run_bulk, args=(queued_records,), daemon=True).start()
+
+    return {
+        "queued": len(queued_records),
+        "skipped": skipped,
+        "uploads": [{k: v for k, v in r.items() if not k.startswith("_")} for r in queued_records],
+    }
 
 
 @app.get("/api/media/projects/{project_id}/{filename}")

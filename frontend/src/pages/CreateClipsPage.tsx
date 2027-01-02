@@ -31,8 +31,9 @@ export function CreateClipsPage({
   onProjectCreated,
   onNavigate,
 }: CreateClipsPageProps) {
-  const [sourceMode, setSourceMode] = useState<'youtube' | 'upload'>('youtube')
+  const [sourceMode, setSourceMode] = useState<'youtube' | 'batch' | 'upload'>('youtube')
   const [url, setUrl] = useState('')
+  const [batchUrls, setBatchUrls] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<UrlValidationResult | null>(null)
   const [validating, setValidating] = useState(false)
@@ -119,6 +120,10 @@ export function CreateClipsPage({
       setError('Please enter a valid YouTube video URL.')
       return
     }
+    if (sourceMode === 'batch' && !batchUrls.trim()) {
+      setError('Paste one or more YouTube video URLs (one per line).')
+      return
+    }
     if (sourceMode === 'upload' && !file) {
       setError('Please select or drop a video file to upload.')
       return
@@ -133,6 +138,35 @@ export function CreateClipsPage({
       const parts = durationPreset.split('-').map(Number)
       minD = parts[0]
       maxD = parts[1]
+    }
+
+    if (sourceMode === 'batch') {
+      setSubmitting(true)
+      try {
+        const res = await api.createBatchProjects({
+          urls: batchUrls,
+          max_clips: maxClips,
+          min_duration: minD,
+          max_duration: maxD,
+          aspect_ratio: aspectRatio,
+          layout,
+          quality,
+          focus_prompt: focusPrompt,
+          enable_subtitles: subStyle.enabled,
+          silence_removal: silenceRemoval,
+          whisper_model: whisperModel,
+          analysis_mode: analysisMode,
+          subtitle_style: subStyle,
+          gaming_mode: gamingMode,
+          gaming_settings: gamingMode ? gamingSettings : {},
+        })
+        if (res.projects[0]) onProjectCreated(res.projects[0])
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Batch creation failed')
+      } finally {
+        setSubmitting(false)
+      }
+      return
     }
 
     const fd = new FormData()
@@ -199,6 +233,17 @@ export function CreateClipsPage({
             </button>
             <button
               type="button"
+              onClick={() => setSourceMode('batch')}
+              className={`px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
+                sourceMode === 'batch'
+                  ? 'bg-purple-600 text-white shadow'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Batch YouTube URLs
+            </button>
+            <button
+              type="button"
               onClick={() => setSourceMode('upload')}
               className={`px-4 py-2 rounded-lg text-xs font-semibold transition-all ${
                 sourceMode === 'upload'
@@ -253,6 +298,19 @@ export function CreateClipsPage({
                 </div>
               )}
             </div>
+          ) : sourceMode === 'batch' ? (
+            <div className="space-y-2">
+              <textarea
+                rows={4}
+                value={batchUrls}
+                onChange={(e) => setBatchUrls(e.target.value)}
+                placeholder={'Paste multiple YouTube links (one per line):\nhttps://www.youtube.com/watch?v=...\nhttps://youtu.be/...'}
+                className="w-full rounded-xl bg-[#07090F] border border-white/[0.1] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-purple-500/60"
+              />
+              <p className="text-[11px] text-zinc-500">
+                Up to 20 URLs processed sequentially through the Gemini quota-safe queue.
+              </p>
+            </div>
           ) : (
             <UploadDropzone file={file} onSelect={setFile} />
           )}
@@ -273,6 +331,7 @@ export function CreateClipsPage({
                 onChange={(e) => setMaxClips(Number(e.target.value))}
                 className="w-full rounded-xl bg-[#07090F] border border-white/[0.1] px-3 py-2.5 text-sm text-white"
               >
+                <option value={0}>All Best Moments (Max)</option>
                 {[5, 10, 15, 20, 30].map((n) => (
                   <option key={n} value={n}>
                     Up to {n} clips
