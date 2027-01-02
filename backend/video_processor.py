@@ -338,7 +338,7 @@ def download_youtube_segment(
         "quiet": True,
         "no_warnings": True,
         "download_ranges": download_range_func(None, [(s, e)]),
-        "force_keyframes_at_cuts": True,
+        "force_keyframes_at_cuts": False,
         "progress_hooks": [hook],
         "retries": 4,
         "fragment_retries": 4,
@@ -601,7 +601,7 @@ def get_encoder_args(use_nvenc: bool, render_preset: str = "balanced") -> tuple[
     cpu_map = {
         "fast": (["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
         "quality": (["-c:v", "libx264", "-preset", "medium", "-crf", "19", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
-        "balanced": (["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
+        "balanced": (["-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0", "-pix_fmt", "yuv420p"], "libx264"),
     }
     return cpu_map.get(preset, cpu_map["balanced"])
 
