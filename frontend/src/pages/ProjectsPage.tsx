@@ -100,7 +100,7 @@ export function ProjectsPage({
                 key={p.id}
                 className="rounded-2xl bg-[#0F121D] border border-white/[0.07] hover:border-purple-500/30 p-4 transition-all"
               >
-                {p.status === 'failed' || p.status === 'cancelled' ? (
+                {p.status === 'failed' || p.status === 'cancelled' || p.status === 'paused_quota' ? (
                   <ProgressTracker
                     project={p}
                     onCancel={() => onCancel(p.id)}

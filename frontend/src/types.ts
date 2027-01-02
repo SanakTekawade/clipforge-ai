@@ -214,7 +214,7 @@ export interface Project {
   width: number
   height: number
   fps: number
-  status: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'paused_quota'
   stage: string
   stage_detail: string
   progress: number
