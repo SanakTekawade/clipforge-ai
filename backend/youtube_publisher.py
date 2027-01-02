@@ -23,7 +23,7 @@ AUTH_FILE = DATA_DIR / "youtube_auth.json"
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8000/api/youtube/oauth/callback"
 
 _state_lock = threading.Lock()
-_pending_states: dict[str, float] = {}
+_pending_states: dict[str, tuple[float, str | None]] = {}
 
 
 def get_redirect_uri() -> str:
@@ -157,10 +157,10 @@ def build_auth_url(redirect_uri: str | None = None) -> str:
     with _state_lock:
         # Clean expired states (> 15 min)
         now = time.time()
-        expired = [k for k, v in _pending_states.items() if now - v > 900]
+        expired = [k for k, (ts, _cv) in _pending_states.items() if now - ts > 900]
         for k in expired:
             _pending_states.pop(k, None)
-        _pending_states[state] = now
+        _pending_states[state] = (now, getattr(flow, "code_verifier", None))
     store["last_redirect_uri"] = eff_redirect
     _write_store(store)
     return auth_url
@@ -168,9 +168,10 @@ def build_auth_url(redirect_uri: str | None = None) -> str:
 
 def handle_oauth_callback(code: str, state: str) -> dict[str, Any]:
     with _state_lock:
-        ts = _pending_states.pop(state, None)
-    if ts is None or time.time() - ts > 900:
+        entry = _pending_states.pop(state, None)
+    if entry is None or time.time() - entry[0] > 900:
         raise ValueError("Invalid or expired OAuth session. Please click Connect YouTube again.")
+    _ts, code_verifier = entry
 
     store = _read_store()
     cfg = _client_config_from_store(store)
@@ -182,6 +183,8 @@ def handle_oauth_callback(code: str, state: str) -> dict[str, Any]:
 
     eff_redirect = store.get("last_redirect_uri") or get_redirect_uri()
     flow = Flow.from_client_config(cfg, scopes=SCOPES, redirect_uri=eff_redirect)
+    if code_verifier:
+        flow.code_verifier = code_verifier
     flow.fetch_token(code=code)
     creds = flow.credentials
 
