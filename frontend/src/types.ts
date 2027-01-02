@@ -108,8 +108,30 @@ export interface Clip {
   word_count?: number
   project_title?: string
   project_duration?: number
+  published_youtube_id?: string
+  published_youtube_url?: string
   created_at: number
   updated_at: number
+}
+
+export interface YouTubeAuthStatus {
+  client_configured: boolean
+  client_id_preview: string
+  redirect_uri: string
+  connected: boolean
+  channel_title: string
+  channel_id: string
+  channel_thumbnail: string
+}
+
+export interface YouTubePublishResult {
+  ok: boolean
+  video_id: string
+  title: string
+  privacy_status: string
+  url: string
+  studio_url: string
+  clip: Clip
 }
 
 export interface GamingSettings {

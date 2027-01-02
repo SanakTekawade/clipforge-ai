@@ -128,6 +128,14 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE projects ADD COLUMN candidates_json TEXT NOT NULL DEFAULT '[]'")
             except sqlite3.OperationalError:
                 pass
+            for col_sql in (
+                "ALTER TABLE clips ADD COLUMN published_youtube_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE clips ADD COLUMN published_youtube_url TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
             # Mark any orphaned processing jobs from a previous crash as failed
             conn.execute(
                 """

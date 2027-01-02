@@ -10,9 +10,12 @@ import {
   Sliders,
   Sparkles,
   Subtitles,
+  Youtube,
+  ExternalLink,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { PublishYouTubeModal } from '../components/PublishYouTubeModal'
 import type { AspectRatio, Clip, LayoutMode, SubtitleStyle, VideoQuality } from '../types'
 import { formatTime, scoreColor } from '../utils'
 
@@ -75,6 +78,7 @@ export function ClipEditorPage({
   const [silenceRemoval, setSilenceRemoval] = useState(false)
   const [subStyle, setSubStyle] = useState<SubtitleStyle>(DEFAULT_SUB)
   const [videoVersion, setVideoVersion] = useState(Date.now())
+  const [publishOpen, setPublishOpen] = useState(false)
 
   useEffect(() => {
     const targetId = clipId || (allClips[0]?.id ?? null)
@@ -264,6 +268,28 @@ export function ClipEditorPage({
               <Download className="w-3.5 h-3.5" />
               Download MP4
             </a>
+          )}
+          {clip && (
+            clip.published_youtube_url ? (
+              <a
+                href={clip.published_youtube_url}
+                target="_blank"
+                rel="noreferrer"
+                className="px-4 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5"
+              >
+                <Youtube className="w-3.5 h-3.5" />
+                Published <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPublishOpen(true)}
+                className="px-4 py-2 rounded-xl bg-red-600/25 hover:bg-red-600/40 border border-red-500/40 text-xs font-bold text-red-100 flex items-center gap-1.5"
+              >
+                <Youtube className="w-3.5 h-3.5" />
+                Upload to YouTube
+              </button>
+            )
           )}
           <button
             onClick={handleRerender}
@@ -882,6 +908,15 @@ export function ClipEditorPage({
           </div>
         </div>
       )}
+
+      <PublishYouTubeModal
+        clip={publishOpen ? clip : null}
+        onClose={() => setPublishOpen(false)}
+        onPublished={(updated) => {
+          setClip(updated)
+          onClipUpdated(updated)
+        }}
+      />
     </div>
   )
 }

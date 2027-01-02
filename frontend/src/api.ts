@@ -179,4 +179,55 @@ export const api = {
       }),
     )
   },
+
+  async getYouTubeStatus(): Promise<import('./types').YouTubeAuthStatus> {
+    return handleJson(await fetch('/api/youtube/status'))
+  },
+
+  async saveYouTubeClient(payload: {
+    client_id?: string
+    client_secret?: string
+    raw_json?: string
+  }): Promise<import('./types').YouTubeAuthStatus> {
+    return handleJson(
+      await fetch('/api/youtube/client', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    )
+  },
+
+  async connectYouTube(): Promise<{ auth_url: string }> {
+    return handleJson(await fetch('/api/youtube/connect', { method: 'POST' }))
+  },
+
+  async disconnectYouTube(clearClient = false): Promise<import('./types').YouTubeAuthStatus> {
+    return handleJson(
+      await fetch('/api/youtube/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_client: clearClient }),
+      }),
+    )
+  },
+
+  async publishClipToYouTube(
+    clipId: string,
+    payload: {
+      title: string
+      description: string
+      hashtags: string[]
+      privacy_status: 'private' | 'unlisted' | 'public'
+      made_for_kids: boolean
+    },
+  ): Promise<import('./types').YouTubePublishResult> {
+    return handleJson(
+      await fetch(`/api/clips/${encodeURIComponent(clipId)}/publish-youtube`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    )
+  },
 }

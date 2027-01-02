@@ -12,7 +12,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import database as db
@@ -32,6 +32,14 @@ from .pipeline import (
     generate_clips_from_moments,
     rerender_single_clip,
     start_project_job,
+)
+from .youtube_publisher import (
+    build_auth_url as yt_build_auth_url,
+    disconnect as yt_disconnect,
+    get_auth_status as yt_get_auth_status,
+    handle_oauth_callback as yt_handle_oauth_callback,
+    save_oauth_client as yt_save_oauth_client,
+    upload_short_to_youtube,
 )
 from .video_processor import (
     fetch_youtube_metadata,
@@ -456,6 +464,8 @@ async def patch_clip(clip_id: str, request: Request) -> dict[str, Any]:
         "crop_zoom",
         "silence_removed",
         "subtitle_style",
+        "published_youtube_id",
+        "published_youtube_url",
     }
     updates = {k: v for k, v in body.items() if k in allowed}
     updated = db.update_clip(clip_id, **updates)
@@ -497,6 +507,138 @@ def remove_clip(clip_id: str) -> dict[str, Any]:
             p.unlink(missing_ok=True)
             p.with_suffix(".ass").unlink(missing_ok=True)
     return {"deleted": True, "id": clip_id}
+
+
+@app.get("/api/youtube/status")
+def youtube_status() -> dict[str, Any]:
+    return yt_get_auth_status()
+
+
+@app.post("/api/youtube/client")
+async def youtube_save_client(request: Request) -> dict[str, Any]:
+    body = await request.json()
+    try:
+        return yt_save_oauth_client(
+            client_id=str(body.get("client_id") or ""),
+            client_secret=str(body.get("client_secret") or ""),
+            raw_json=str(body.get("raw_json") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/youtube/connect")
+async def youtube_connect(request: Request) -> dict[str, Any]:
+    try:
+        base_url = str(request.base_url).rstrip("/")
+        # Prefer localhost 127.0.0.1 callback when running locally
+        redirect_uri = None
+        if "127.0.0.1" in base_url or "localhost" in base_url:
+            redirect_uri = f"{base_url}/api/youtube/oauth/callback"
+        auth_url = yt_build_auth_url(redirect_uri=redirect_uri)
+        return {"auth_url": auth_url}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/youtube/oauth/callback", response_class=HTMLResponse)
+def youtube_oauth_callback(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+):
+    if error:
+        return HTMLResponse(
+            f"""<html><body style="background:#06070B;color:#f4f4f5;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+            <div style="background:#111420;border:1px solid #ef4444;border-radius:16px;padding:32px;max-width:440px;text-align:center">
+              <h2 style="margin:0 0 10px;color:#fca5a5">YouTube Connection Cancelled</h2>
+              <p style="font-size:14px;color:#a1a1aa">{error}</p>
+              <button onclick="window.close()" style="margin-top:16px;padding:10px 20px;border-radius:10px;border:none;background:#9333ea;color:#fff;font-weight:700;cursor:pointer">Close Window</button>
+            </div></body></html>""",
+            status_code=400,
+        )
+    try:
+        ch = yt_handle_oauth_callback(code=code, state=state)
+        title = ch.get("title") or "YouTube Channel"
+        return HTMLResponse(
+            f"""<html><body style="background:#06070B;color:#f4f4f5;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+            <div style="background:#111420;border:1px solid #10b981;border-radius:16px;padding:32px;max-width:440px;text-align:center">
+              <h2 style="margin:0 0 10px;color:#6ee7b7">Connected!</h2>
+              <p style="font-size:14px;color:#e4e4e7">YouTube channel <b>{title}</b> is now connected to ClipForge AI.</p>
+              <p style="font-size:12px;color:#a1a1aa">You can close this window and return to ClipForge AI.</p>
+              <script>try{{window.opener&&window.opener.postMessage({{type:'youtube_connected'}},'*');}}catch(e){{}}setTimeout(()=>window.close(),1800);</script>
+            </div></body></html>"""
+        )
+    except Exception as exc:
+        return HTMLResponse(
+            f"""<html><body style="background:#06070B;color:#f4f4f5;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+            <div style="background:#111420;border:1px solid #ef4444;border-radius:16px;padding:32px;max-width:460px;text-align:center">
+              <h2 style="margin:0 0 10px;color:#fca5a5">Connection Failed</h2>
+              <p style="font-size:13px;color:#d4d4d8">{str(exc)}</p>
+              <button onclick="window.close()" style="margin-top:16px;padding:10px 20px;border-radius:10px;border:none;background:#9333ea;color:#fff;font-weight:700;cursor:pointer">Close</button>
+            </div></body></html>""",
+            status_code=400,
+        )
+
+
+@app.post("/api/youtube/disconnect")
+async def youtube_disconnect_endpoint(request: Request) -> dict[str, Any]:
+    clear_client = False
+    try:
+        body = await request.json()
+        clear_client = bool(body.get("clear_client", False))
+    except Exception:
+        pass
+    return yt_disconnect(clear_client=clear_client)
+
+
+@app.post("/api/clips/{clip_id}/publish-youtube")
+async def publish_clip_youtube(clip_id: str, request: Request) -> dict[str, Any]:
+    if not SAFE_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="Invalid clip ID")
+    clip = db.get_clip(clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    file_path = Path(clip.get("file_path") or "")
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Clip MP4 file not found on disk.")
+
+    body: dict[str, Any] = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+
+    title = str(body.get("title") or clip.get("youtube_title") or clip.get("title") or "Viral Short")
+    description = str(body.get("description") or clip.get("description") or clip.get("caption") or "")
+    raw_tags = body.get("hashtags")
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()]
+    elif isinstance(raw_tags, list):
+        tags = [str(t) for t in raw_tags]
+    else:
+        tags = clip.get("hashtags") or []
+    privacy_status = str(body.get("privacy_status") or "private").lower()
+    made_for_kids = bool(body.get("made_for_kids", False))
+
+    try:
+        res = upload_short_to_youtube(
+            file_path=file_path,
+            title=title,
+            description=description,
+            hashtags=tags,
+            privacy_status=privacy_status,
+            made_for_kids=made_for_kids,
+        )
+        updated = db.update_clip(
+            clip_id,
+            published_youtube_id=res["video_id"],
+            published_youtube_url=res["url"],
+        )
+        return {**res, "clip": updated}
+    except Exception as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=400, detail=msg)
 
 
 @app.get("/api/media/projects/{project_id}/{filename}")

@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../api'
 import { ClipCard } from '../components/ClipCard'
 import { HighlightTimeline } from '../components/HighlightTimeline'
+import { PublishYouTubeModal } from '../components/PublishYouTubeModal'
 import type { Clip, Project } from '../types'
 
 interface GeneratedClipsPageProps {
@@ -27,6 +28,7 @@ export function GeneratedClipsPage({
   const [minScore, setMinScore] = useState(0)
   const [sortBy, setSortBy] = useState('score_desc')
   const [error, setError] = useState('')
+  const [publishClip, setPublishClip] = useState<Clip | null>(null)
 
   useEffect(() => {
     if (!initialProjectId) {
@@ -203,10 +205,19 @@ export function GeneratedClipsPage({
               clip={c}
               onEdit={onEditClip}
               onDelete={handleDelete}
+              onPublishYouTube={(item) => setPublishClip(item)}
             />
           ))}
         </div>
       )}
+
+      <PublishYouTubeModal
+        clip={publishClip}
+        onClose={() => setPublishClip(null)}
+        onPublished={(updated) => {
+          setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
+        }}
+      />
     </div>
   )
 }

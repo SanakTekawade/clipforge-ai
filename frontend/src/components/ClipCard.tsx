@@ -4,10 +4,12 @@ import {
   Copy,
   Download,
   Edit3,
+  ExternalLink,
   Pause,
   Play,
   Sparkles,
   Trash2,
+  Youtube,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { Clip } from '../types'
@@ -17,9 +19,10 @@ interface ClipCardProps {
   clip: Clip
   onEdit: (clip: Clip) => void
   onDelete: (clip: Clip) => void
+  onPublishYouTube?: (clip: Clip) => void
 }
 
-export function ClipCard({ clip, onEdit, onDelete }: ClipCardProps) {
+export function ClipCard({ clip, onEdit, onDelete, onPublishYouTube }: ClipCardProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const [playing, setPlaying] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -153,7 +156,30 @@ export function ClipCard({ clip, onEdit, onDelete }: ClipCardProps) {
         )}
 
         {/* Action buttons */}
-        <div className="grid grid-cols-4 gap-1.5 pt-3 border-t border-white/[0.06]">
+        <div className="space-y-1.5 pt-3 border-t border-white/[0.06]">
+          {onPublishYouTube && (
+            clip.published_youtube_url ? (
+              <a
+                href={clip.published_youtube_url}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold transition-colors"
+              >
+                <Youtube className="w-3.5 h-3.5" />
+                Published on YouTube <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onPublishYouTube(clip)}
+                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/35 text-red-200 border border-red-500/35 text-[11px] font-bold transition-colors"
+              >
+                <Youtube className="w-3.5 h-3.5" />
+                Upload to YouTube Shorts
+              </button>
+            )
+          )}
+          <div className="grid grid-cols-4 gap-1.5">
           <a
             href={clip.download_url}
             download
@@ -191,6 +217,7 @@ export function ClipCard({ clip, onEdit, onDelete }: ClipCardProps) {
             <Trash2 className="w-3.5 h-3.5" />
             Delete
           </button>
+          </div>
         </div>
       </div>
     </article>
