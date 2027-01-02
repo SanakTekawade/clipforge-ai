@@ -340,21 +340,46 @@ def download_youtube_segment(
         "download_ranges": download_range_func(None, [(s, e)]),
         "force_keyframes_at_cuts": True,
         "progress_hooks": [hook],
-        "retries": 3,
-        "fragment_retries": 3,
+        "retries": 4,
+        "fragment_retries": 4,
+        "socket_timeout": 30,
     }
     js_rt = find_js_runtime()
     if js_rt:
         base_opts["js_runtimes"] = js_rt
 
+    safe_h = min(max_height, 1080)
+    fallback_fmt = (
+        f"bv*[vcodec^=avc1][height<={safe_h}]+ba[ext=m4a]/"
+        f"bv*[height<={safe_h}][ext=mp4]+ba[ext=m4a]/"
+        f"b[height<={safe_h}]/best"
+    )
     attempts = [
         base_opts,
-        {**base_opts, "extractor_args": {"youtube": {"player_client": ["android_vr", "web_safari"]}}},
-        {**base_opts, "format": f"b[height<={max_height}]/best", "extractor_args": {"youtube": {"player_client": ["tv", "android_vr"]}}},
+        {
+            **base_opts,
+            "force_keyframes_at_cuts": False,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "web_safari"]}},
+        },
+        {
+            **base_opts,
+            "format": fallback_fmt,
+            "force_keyframes_at_cuts": False,
+            "extractor_args": {"youtube": {"player_client": ["tv", "android_vr"]}},
+        },
+        {
+            **base_opts,
+            "format": f"b[height<={min(max_height, 720)}]/b/best",
+            "force_keyframes_at_cuts": False,
+            "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "web"]}},
+        },
     ]
 
     last_exc: Exception | None = None
     for idx, opts in enumerate(attempts):
+        # Clear any partial/corrupt files from prior failed attempts
+        for old in out_dir.glob(f"{file_stem}.*"):
+            old.unlink(missing_ok=True)
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([url])

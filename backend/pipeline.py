@@ -473,6 +473,8 @@ def _run_pipeline(project_id: str) -> None:
                 sub_style.update(settings["subtitle_style"])
 
             total_picked = len(picked)
+            rendered_count = 0
+            last_seg_error: Exception | None = None
             for i, cand in enumerate(picked, 1):
                 if cancelled():
                     raise RuntimeError("CANCELLED")
@@ -654,6 +656,17 @@ def _run_pipeline(project_id: str) -> None:
                             "words": clip_words,
                         }
                     )
+                    rendered_count += 1
+                except RuntimeError as exc:
+                    if str(exc) == "CANCELLED":
+                        raise
+                    last_seg_error = exc
+                    logger.warning("Clip %d/%d segment skipped: %s", i, total_picked, exc)
+                    warnings.append(f"Clip {i} skipped: {str(exc)[:140]}")
+                except Exception as exc:
+                    last_seg_error = exc
+                    logger.warning("Clip %d/%d segment failed: %s", i, total_picked, exc)
+                    warnings.append(f"Clip {i} skipped: {str(exc)[:140]}")
                 finally:
                     # Immediately delete temporary clip segment buffer
                     if tmp_seg is not None:
@@ -661,12 +674,15 @@ def _run_pipeline(project_id: str) -> None:
                     if tmp_seg_wav is not None:
                         tmp_seg_wav.unlink(missing_ok=True)
 
+            if rendered_count == 0 and last_seg_error is not None:
+                raise last_seg_error
+
             db.update_project(
                 project_id,
                 status="completed",
                 stage="completed",
                 progress=100.0,
-                stage_detail=f"Completed — {total_picked} clip{'s' if total_picked != 1 else ''} ready (full video not stored)",
+                stage_detail=f"Completed — {rendered_count} clip{'s' if rendered_count != 1 else ''} ready (full video not stored)",
                 warning=" | ".join(warnings)[:500],
                 error="",
                 error_code="",
