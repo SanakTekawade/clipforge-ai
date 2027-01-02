@@ -957,6 +957,10 @@ def _resolve_target_dimensions(
     if q not in ("720p", "1080p", "4k"):
         q = "1080p"
 
+    # Never fake-upscale a 1080p/720p source into 4K (4x-8x slower CPU encode, zero extra detail)
+    if q == "4k" and src_h > 0 and src_h < 1800:
+        q = "1080p" if src_h >= 900 else "720p"
+
     if aspect_ratio in ASPECT_DIMENSIONS:
         tw, th = ASPECT_DIMENSIONS[aspect_ratio][q]
         return tw, th
